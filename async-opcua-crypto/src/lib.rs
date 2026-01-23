@@ -97,6 +97,13 @@ pub(crate) mod algorithms {
     pub(crate) const DSIG_RSA_PSS_SHA2_256: &str =
         "http://opcfoundation.org/UA/security/rsa-pss-sha2-256";
 
+    /// Asymmetric digital signature algorithm using ECDSA-SHA256
+    pub(crate) const DSIG_ECDSA_SHA2_256: &str =
+        "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256";
+    /// Asymmetric digital signature algorithm using ECDSA-SHA384
+    pub(crate) const DSIG_ECDSA_SHA2_384: &str =
+        "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384";
+
     // Key derivation algorithm P_SHA1
     //pub const KEY_P_SHA1: &str = "http://docs.oasis-open.org/ws-sx/ws-secureconversation/200512/dk/p_sha1";
 

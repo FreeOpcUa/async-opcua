@@ -1,6 +1,7 @@
 use opcua_types::{constants, Error, StatusCode};
 
 pub(crate) mod aes;
+pub(crate) mod ecc;
 pub(crate) mod rsa;
 
 pub use aes::AesDerivedKeys;

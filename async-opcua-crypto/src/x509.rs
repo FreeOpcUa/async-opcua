@@ -20,7 +20,8 @@ use rsa::pkcs1v15;
 use rsa::PublicKey as RsaPublicKey;
 use x509_cert::{
     self as x509,
-    der::asn1::{Ia5String, OctetString},
+    builder::profile::cabf::tls::{CertificateType, Subscriber, Tls12Options},
+    der::asn1::{Ia5String, OctetString, Utf8StringRef},
     ext::pkix::name::GeneralName,
 };
 

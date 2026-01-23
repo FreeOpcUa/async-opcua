@@ -39,5 +39,10 @@ sha2 = { workspace = true }
 x509-cert = { workspace = true }
 spki = { workspace = true }
 
+elliptic-curve = { workspace = true }
+ecdsa = { workspace = true }
+p384 = { workspace = true }
+bp256 = { workspace = true }
+
 [dev-dependencies]
 tempdir = "0.3"

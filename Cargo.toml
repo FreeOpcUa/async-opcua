@@ -64,6 +64,11 @@ crypto-common = "^0.2.1"
 
 spki = { version = "0.8.0" }
 
+elliptic-curve = { version = "^0.14.0", features = ["ecdh", "alloc", "pkcs8"] }
+ecdsa = { version = "^0.17.0", features = ["algorithm", "der"] }
+p384 = { version = "^0.14.0", features = ["arithmetic"] }
+bp256 = { version = "^0.14.0", features = ["arithmetic", "ecdsa", "sha256"] }
+
 # Compile the crypto dependencies in release even in debug, to make test
 # performance tolerable. This makes initial compile times slightly worse,
 # but tests run way faster.

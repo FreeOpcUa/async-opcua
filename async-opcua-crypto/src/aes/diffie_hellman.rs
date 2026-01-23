@@ -30,8 +30,132 @@ pub trait DiffieHellmanExchange: Send + Sync {
     fn set_local_nonce(&mut self, local_nonce: &[u8]);
 
     /// Derive the AES keypair from the remote nonce (public key or random bytes).
-    fn derive_keypair(&self, remote_nonce: &[u8]) -> Result<AesKeyPair, Error>;
+    fn derive_keypair(&self, remote_nonce: &[u8]) -> Result<AesKeypair, Error>;
 }
+
+mod ecc {
+    use crypto_common::Generate;
+    use elliptic_curve::{
+        ecdh::{EphemeralSecret, SharedSecret},
+        PublicKey,
+    };
+    use opcua_types::{Error, StatusCode};
+    use spki::{DecodePublicKey, EncodePublicKey};
+
+    use crate::{
+        aes::diffie_hellman::DiffieHellmanExchange,
+        policy::{aes::AesSymmetricEncryptionAlgorithm, ecc::EccSecurityPolicy},
+        AesDerivedKeys, AesKey, SecureChannelRole,
+    };
+
+    pub(crate) struct EccDiffieHellman<T: EccSecurityPolicy> {
+        ephemeral_key: EphemeralSecret<T::TCurve>,
+        role: SecureChannelRole,
+    }
+
+    impl<T: EccSecurityPolicy> EccDiffieHellman<T> {
+        pub(crate) fn new(role: SecureChannelRole) -> Self {
+            let ephemeral_key = EphemeralSecret::generate_from_rng(&mut rand::rng());
+            Self {
+                ephemeral_key,
+                role,
+            }
+        }
+
+        fn derive_channel_keys(
+            &self,
+            role: SecureChannelRole,
+            shared_secret: &SharedSecret<T::TCurve>,
+            local_nonce: &[u8],
+            remote_nonce: &[u8],
+        ) -> Result<AesDerivedKeys, Error> {
+            let required_length = T::DERIVED_SIGNATURE_KEY_LENGTH
+                + T::SymmetricEncryption::KEY_LENGTH
+                + T::SymmetricEncryption::IV_LENGTH;
+
+            let salt_length = std::mem::size_of::<u16>()
+                + 11 // Length of opcua-client and opcua-server.
+                + local_nonce.len()
+                + remote_nonce.len();
+
+            let mut salt = vec![0u8; salt_length];
+            let bytes = (required_length as u16).to_le_bytes();
+            salt.copy_from_slice(&bytes);
+            match role {
+                SecureChannelRole::Client => salt.copy_from_slice(b"opcua-client"),
+                SecureChannelRole::Server => salt.copy_from_slice(b"opcua-server"),
+            }
+            salt.copy_from_slice(local_nonce);
+            salt.copy_from_slice(remote_nonce);
+
+            let raw = shared_secret
+            .extract::<<T::SymmetricEncryption as AesSymmetricEncryptionAlgorithm>::DigestMethod>(
+            Some(&salt),
+        );
+
+            let mut data = vec![0u8; required_length];
+            raw.expand(&salt, &mut data)
+                .map_err(|e| Error::new(StatusCode::BadInternalError, e))?;
+            Ok(AesDerivedKeys {
+                signing_key: data[0..T::DERIVED_SIGNATURE_KEY_LENGTH].to_vec(),
+                encryption_key: AesKey::new(
+                    data[T::DERIVED_SIGNATURE_KEY_LENGTH
+                        ..(T::DERIVED_SIGNATURE_KEY_LENGTH + T::SymmetricEncryption::KEY_LENGTH)]
+                        .to_vec(),
+                ),
+                initialization_vector: data
+                    [(T::DERIVED_SIGNATURE_KEY_LENGTH + T::SymmetricEncryption::KEY_LENGTH)..]
+                    .to_vec(),
+            })
+        }
+    }
+
+    impl<T: EccSecurityPolicy + 'static> DiffieHellmanExchange for EccDiffieHellman<T>
+    where
+        PublicKey<T::TCurve>: EncodePublicKey + DecodePublicKey,
+    {
+        fn get_local_nonce(&self) -> Vec<u8> {
+            self.ephemeral_key
+                .public_key()
+                .to_public_key_der()
+                .unwrap()
+                .as_bytes()
+                .to_vec()
+        }
+
+        fn set_local_nonce(&mut self, _local_nonce: &[u8]) {
+            // For security, the elliptic-curves crate doesn't actually allow setting this value at all.
+            panic!("Setting local nonce is not supported for ECC Diffie-Hellman");
+        }
+
+        fn derive_keypair(&self, remote_nonce: &[u8]) -> Result<super::AesKeypair, Error> {
+            let shared_secret = self.ephemeral_key.diffie_hellman(
+                &PublicKey::<T::TCurve>::from_public_key_der(remote_nonce).map_err(|e| {
+                    Error::new(
+                        StatusCode::BadSecurityChecksFailed,
+                        format!("Invalid public key DER: {}", e),
+                    )
+                })?,
+            );
+
+            let local_nonce = self.get_local_nonce();
+            let local_keys =
+                self.derive_channel_keys(self.role, &shared_secret, &local_nonce, remote_nonce)?;
+            let remote_keys = self.derive_channel_keys(
+                self.role.opposite(),
+                &shared_secret,
+                remote_nonce,
+                &local_nonce,
+            )?;
+            Ok(super::AesKeypair {
+                local: local_keys,
+                remote: remote_keys,
+            })
+        }
+    }
+}
+
+pub(crate) use ecc::EccDiffieHellman;
 
 mod rsa {
     use opcua_types::Error;

@@ -1,11 +1,16 @@
 use std::marker::PhantomData;
 
+use crypto_common::BlockSizeUser;
 use ecdsa::{
-    hazmat::DigestAlgorithm,
     signature::{Signer, Verifier},
-    EcdsaCurve, PrimeCurve, Signature, SignatureSize, SigningKey, VerifyingKey,
+    DigestAlgorithm, EcdsaCurve, PrimeCurve, Signature, SignatureSize, SigningKey, VerifyingKey,
 };
-use elliptic_curve::{array::ArraySize, CurveArithmetic, PublicKey};
+use elliptic_curve::{
+    array::ArraySize,
+    sec1::{FromSec1Point, ModulusSize, ToSec1Point},
+    CurveArithmetic, FieldBytesSize, PublicKey,
+};
+use hmac::EagerHash;
 use opcua_types::{Error, StatusCode};
 use spki::{DecodePublicKey, EncodePublicKey};
 
@@ -37,6 +42,7 @@ pub(crate) trait EccSecurityPolicy {
 
     const ASYMMETRIC_SIGNATURE_ALGORITHM: &'static str;
 
+    type DigestMethod: BlockSizeUser + Clone + digest::Digest + EagerHash;
     type SymmetricEncryption: AesSymmetricEncryptionAlgorithm;
     type SymmetricSignature: AesSymmetricSignatureAlgorithm;
 }
@@ -48,11 +54,11 @@ where
     // <T::TCurve as CurveArithmetic>::Scalar: SignPrimitive<T::TCurve>,
     // <T::TCurve as CurveArithmetic>::AffinePoint: VerifyPrimitive<T::TCurve>,
     SignatureSize<T::TCurve>: ArraySize,
-    PublicKey<T::TCurve>: DecodePublicKey + EncodePublicKey,
+    PublicKey<T::TCurve>: FromSec1Point<T::TCurve> + ToSec1Point<T::TCurve>,
+    FieldBytesSize<T::TCurve>: ModulusSize,
 {
     type TPrivateKey = elliptic_curve::SecretKey<T::TCurve>;
     type TPublicKey = elliptic_curve::PublicKey<T::TCurve>;
-    type TDerivedKey = AesDerivedKeys;
 
     fn uri() -> &'static str {
         T::SECURITY_POLICY_URI
@@ -166,7 +172,7 @@ where
     }
 
     fn symmetric_decrypt(
-        keys: &Self::TDerivedKey,
+        keys: &AesDerivedKeys,
         src: &[u8],
         dst: &mut [u8],
     ) -> Result<usize, Error> {
@@ -175,7 +181,7 @@ where
     }
 
     fn symmetric_encrypt(
-        keys: &Self::TDerivedKey,
+        keys: &AesDerivedKeys,
         src: &[u8],
         dst: &mut [u8],
     ) -> Result<usize, Error> {
@@ -184,7 +190,7 @@ where
     }
 
     fn symmetric_sign(
-        keys: &Self::TDerivedKey,
+        keys: &AesDerivedKeys,
         data: &[u8],
         signature: &mut [u8],
     ) -> Result<(), Error> {
@@ -192,7 +198,7 @@ where
     }
 
     fn symmetric_verify_signature(
-        keys: &Self::TDerivedKey,
+        keys: &AesDerivedKeys,
         data: &[u8],
         signature: &[u8],
     ) -> Result<(), Error> {
@@ -231,6 +237,8 @@ impl EccSecurityPolicy for EccNistP384 {
 
     const ASYMMETRIC_SIGNATURE_ALGORITHM: &'static str = crate::algorithms::DSIG_ECDSA_SHA2_384;
 
+    type DigestMethod = sha2::Sha384;
+
     type SymmetricEncryption = crate::policy::aes::Aes256Cbc;
     type SymmetricSignature = crate::policy::aes::DsigHmacSha384;
 }
@@ -247,6 +255,8 @@ impl EccSecurityPolicy for EccBrainpoolP256r1 {
     const ASYMMETRIC_KEY_LENGTH: (usize, usize) = (256, 256);
     const ASYMMETRIC_SIGNATURE_ALGORITHM: &'static str = crate::algorithms::DSIG_ECDSA_SHA2_256;
 
+    type DigestMethod = sha2::Sha256;
+
     type SymmetricEncryption = crate::policy::aes::Aes128Cbc;
     type SymmetricSignature = crate::policy::aes::DsigHmacSha256;
 }
@@ -255,6 +265,26 @@ impl EccSecurityPolicy for EccBrainpoolP256r1 {
 mod tests {
     use crypto_common::Generate;
     use elliptic_curve::ecdh::EphemeralSecret;
+
+    // Temp, validate that EccPolicy<P> for each policy
+    // implements SecurityPolicyImpl. There are some extra
+    // bounds needed on the impl that we want to check.
+    // Once this is actually in use elsewhere this test can be removed.
+    #[allow(dead_code)]
+    mod test_trait_impl {
+        use crate::policy::{
+            ecc::{EccBrainpoolP256r1, EccNistP384, EccPolicy},
+            SecurityPolicyImpl,
+        };
+
+        type PolicyNistP384 = EccPolicy<EccNistP384>;
+        type PolicyBrainpoolP256r1 = EccPolicy<EccBrainpoolP256r1>;
+
+        fn _assert_impls() {
+            <PolicyNistP384 as SecurityPolicyImpl>::as_str();
+            <PolicyBrainpoolP256r1 as SecurityPolicyImpl>::as_str();
+        }
+    }
 
     #[test]
     fn test_how_does_diffie_hellman_work() {

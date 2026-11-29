@@ -176,6 +176,13 @@ pub(super) enum SessionState {
     Terminated,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CloseRequest {
+    None,
+    Disconnect,
+    GuardDropped,
+}
+
 static NEXT_SESSION_ID: AtomicU32 = AtomicU32::new(1);
 
 /// An OPC-UA session. This session provides methods for all supported services that require an open session.
@@ -206,7 +213,7 @@ pub struct Session {
     pub(super) trigger_publish_tx: tokio::sync::watch::Sender<Instant>,
     pub(super) session_nonce_length: usize,
     decoding_options: DecodingOptions,
-    pub(crate) close_tx: tokio::sync::watch::Sender<bool>,
+    close_tx: tokio::sync::watch::Sender<CloseRequest>,
 }
 
 impl Session {
@@ -226,7 +233,7 @@ impl Session {
         let (state_watch_tx, state_watch_rx) =
             tokio::sync::watch::channel(SessionState::Disconnected);
         let (trigger_publish_tx, trigger_publish_rx) = tokio::sync::watch::channel(Instant::now());
-        let (close_tx, close_rx) = tokio::sync::watch::channel(false);
+        let (close_tx, close_rx) = tokio::sync::watch::channel(CloseRequest::None);
 
         let session = Arc::new(Session {
             channel,
@@ -349,35 +356,67 @@ impl Session {
     }
 
     /// Inner method for disconnect. [`Session::disconnect`] and [`Session::disconnect_without_delete_subscriptions`]
-    /// are shortands for this with `delete_subscriptions` set to `false` and `true` respectively, and
+    /// are shorthands for this with `delete_subscriptions` set to `true` and `false` respectively, and
     /// `disable_reconnect` set to `true`.
     pub async fn disconnect_inner(
         &self,
         delete_subscriptions: bool,
         disable_reconnect: bool,
     ) -> Result<(), Error> {
-        if disable_reconnect {
-            self.should_reconnect.store(false, Ordering::Relaxed);
+        if !disable_reconnect {
+            let result = self.close_connection(delete_subscriptions).await;
+            self.wait_for_state(false).await;
+            return result;
         }
-        let mut res = Ok(());
-        if let Err(e) = self.close_session(delete_subscriptions).await {
-            session_warn!(
-                self,
-                "Failed to close session, channel will be closed anyway: {e}"
-            );
-            res = Err(e);
+
+        self.disable_reconnects();
+        self.close_tx.send_if_modified(|request| {
+            if *request != CloseRequest::None {
+                return false;
+            }
+
+            *request = CloseRequest::Disconnect;
+            true
+        });
+
+        if self.close_tx.is_closed() {
+            return Ok(());
         }
-        self.channel.close_channel().await;
 
-        self.wait_for_state(false).await;
+        // Connection setup may finish as the driver receives the close request.
+        let close = async {
+            if !self.wait_for_connection().await {
+                return Ok(());
+            }
 
-        res
+            self.close_connection(delete_subscriptions).await
+        };
+
+        let result = tokio::select! {
+            biased;
+            result = close => result,
+            _ = self.close_tx.closed() => return Ok(()),
+        };
+
+        self.close_tx.closed().await;
+        result
     }
 
-    /// Disconnect from the server and wait until disconnected.
-    /// This will set the `should_reconnect` flag to false on the session, indicating
-    /// that it should not attempt to reconnect to the server. You may clear this flag
-    /// yourself to
+    async fn close_connection(&self, delete_subscriptions: bool) -> Result<(), Error> {
+        let result = self.close_session(delete_subscriptions).await;
+        if let Err(error) = &result {
+            session_warn!(
+                self,
+                "Failed to close session, channel will be closed anyway: {error}"
+            );
+        }
+
+        self.channel.close_channel().await;
+        result
+    }
+
+    /// Stop connection attempts or close the active session, then wait for the event loop to finish.
+    /// The session event loop must continue being polled while this method waits.
     pub async fn disconnect(&self) -> Result<(), Error> {
         self.disconnect_inner(true, true).await
     }
@@ -525,6 +564,6 @@ impl std::ops::Deref for SessionDropGuard {
 
 impl Drop for SessionDropGuard {
     fn drop(&mut self) {
-        let _ = self.session.close_tx.send(true);
+        let _ = self.session.close_tx.send(CloseRequest::GuardDropped);
     }
 }

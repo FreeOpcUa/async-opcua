@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use bytes::BytesMut;
 use log::debug;
 use opcua::{
-    client::IdentityToken,
+    client::{ClientBuilder, IdentityToken},
     core::comms::tcp_codec::{Message, TcpCodec},
     core::config::Config,
     crypto::{CertificateStore, SecurityPolicy, Thumbprint, X509},
@@ -96,6 +96,40 @@ async fn hello_timeout() {
         }
     }
     debug!("Test passed, closing server");
+}
+
+#[tokio::test]
+async fn disconnect_interrupts_an_unanswered_hello() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let endpoint = format!("opc.tcp://{}/", listener.local_addr().unwrap());
+
+        let mut client = ClientBuilder::new()
+            .application_name("Disconnect test")
+            .application_uri("urn:opcua:disconnect-test")
+            .create_sample_keypair(false)
+            .client()
+            .unwrap();
+
+        let (session, driver) = client
+            .connect_to_endpoint_directly(endpoint, IdentityToken::Anonymous)
+            .unwrap();
+
+        let running = driver.spawn();
+        let (mut socket, _) = listener.accept().await.unwrap();
+
+        let mut message_header = [0; 4];
+        socket.read_exact(&mut message_header).await.unwrap();
+        assert_eq!(&message_header, b"HELF");
+
+        session.disconnect().await.unwrap();
+        assert_eq!(running.await.unwrap(), StatusCode::Good);
+
+        let mut hello_tail = Vec::new();
+        socket.read_to_end(&mut hello_tail).await.unwrap();
+    })
+    .await
+    .expect("disconnect must shut down the driver without a server acknowledgement");
 }
 
 #[tokio::test]

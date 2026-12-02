@@ -5,7 +5,7 @@ use std::{sync::atomic::Ordering, time::Duration};
 use opcua::{
     client::IdentityToken,
     crypto::SecurityPolicy,
-    types::{MessageSecurityMode, UserTokenPolicy},
+    types::{MessageSecurityMode, NodeId, StatusCode, UserTokenPolicy},
 };
 use tokio::net::TcpListener;
 
@@ -88,4 +88,25 @@ async fn dead_event_loop_does_not_leave_the_session_looking_connected_or_hanging
     let _ = tokio::time::timeout(Duration::from_secs(5), session.disconnect())
         .await
         .expect("disconnect hung after the event loop was gone");
+}
+
+#[tokio::test]
+async fn disconnect_returns_close_session_error_and_stops_the_driver() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut tester = Tester::new_default_server(false).await;
+        let (session, driver) = tester.connect_default().await.unwrap();
+        let running = driver.spawn();
+        assert!(session.wait_for_connection().await);
+
+        session.channel().set_auth_token(NodeId::null());
+        let error = session
+            .disconnect()
+            .await
+            .expect_err("server should reject CloseSession with an invalid authentication token");
+
+        assert_eq!(error.status(), StatusCode::BadSessionIdInvalid);
+        assert_eq!(running.await.unwrap(), StatusCode::Good);
+    })
+    .await
+    .expect("disconnect must stop the driver even when CloseSession is rejected");
 }

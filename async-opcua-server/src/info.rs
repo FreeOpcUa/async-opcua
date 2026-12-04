@@ -18,7 +18,8 @@ use opcua_core::comms::url::{hostname_from_url, url_matches_except_host};
 use opcua_core::handle::AtomicHandle;
 use opcua_core::sync::RwLock;
 use opcua_crypto::{
-    legacy_decrypt_secret, verify_x509_identity_token, PrivateKey, SecurityPolicy, X509,
+    legacy_decrypt_secret, verify_x509_identity_token, CertificateStore, PrivateKey,
+    SecurityPolicy, X509,
 };
 use opcua_types::{
     profiles, status_code::StatusCode, ActivateSessionRequest, AnonymousIdentityToken,
@@ -53,10 +54,8 @@ pub struct ServerInfo {
     pub servers: Vec<String>,
     /// Server configuration
     pub config: Arc<ServerConfig>,
-    /// Server public certificate read from config location or null if there is none
-    pub server_certificate: Option<X509>,
-    /// Server private key
-    pub server_pkey: Option<PrivateKey>,
+    /// Server certificate store.
+    pub certificate_store: Arc<CertificateStore>,
     /// Operational limits
     pub(crate) operational_limits: OperationalLimits,
     /// Current state
@@ -297,7 +296,10 @@ impl ServerInfo {
 
     /// Get the server certificate as a byte string.
     pub fn server_certificate_as_byte_string(&self) -> ByteString {
-        if let Some(ref server_certificate) = self.server_certificate {
+        if let Ok(ref server_certificate) = self
+            .certificate_store
+            .read_own_cert(opcua_crypto::ApplicationCertificateKind::RSA)
+        {
             server_certificate.as_byte_string()
         } else {
             ByteString::null()
@@ -332,6 +334,10 @@ impl ServerInfo {
     /// It is possible that the endpoint does not exist, or that the token is invalid / unsupported
     /// or that the token cannot be used with the end point. The return codes reflect the responses
     /// that ActivateSession would expect from a service call.
+    ///
+    /// `server_certificate` and `server_pkey` are the server certificate and key the session
+    /// was created with, which the client used to encrypt or sign the token.
+    #[allow(clippy::too_many_arguments)]
     pub async fn authenticate_endpoint(
         &self,
         request: &ActivateSessionRequest,
@@ -340,6 +346,8 @@ impl ServerInfo {
         security_mode: MessageSecurityMode,
         user_identity_token: ExtensionObject,
         server_nonce: &ByteString,
+        server_certificate: &Option<X509>,
+        server_pkey: &Option<PrivateKey>,
     ) -> Result<UserToken, Error> {
         // Get security from endpoint url
         if let Some(endpoint) = self.config.find_endpoint(
@@ -364,7 +372,7 @@ impl ServerInfo {
                     self.authenticate_username_identity_token(
                         endpoint,
                         &token,
-                        &self.server_pkey,
+                        server_pkey,
                         server_nonce,
                     )
                     .await
@@ -374,7 +382,7 @@ impl ServerInfo {
                         endpoint,
                         &token,
                         &request.user_token_signature,
-                        &self.server_certificate,
+                        server_certificate,
                         server_nonce,
                     )
                     .await
@@ -383,7 +391,7 @@ impl ServerInfo {
                     self.authenticate_issued_identity_token(
                         endpoint,
                         &token,
-                        &self.server_pkey,
+                        server_pkey,
                         server_nonce,
                     )
                     .await

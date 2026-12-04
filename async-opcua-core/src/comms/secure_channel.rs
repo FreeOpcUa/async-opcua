@@ -18,7 +18,7 @@ use tracing::{error, trace};
 
 use opcua_crypto::{
     AesDerivedKeys, CertificateStore, DiffieHellmanExchange, KeySize, PrivateKey, PublicKey,
-    SecureChannelRole, SecurityPolicy, X509Data, X509,
+    SecureChannelRole, SecurityPolicy, X509,
 };
 use opcua_types::{
     status_code::StatusCode, write_bytes, write_u32, write_u8, ByteString, ChannelSecurityToken,
@@ -123,11 +123,9 @@ impl SecureChannel {
         encoding_context: Arc<RwLock<ContextOwned>>,
     ) -> SecureChannel {
         let (cert, private_key) = {
-            let (cert, pkey) = match certificate_store.ensure_key_pair(
-                opcua_crypto::ApplicationCertificateKind::RSA,
-                None::<X509Data>,
-                false,
-            ) {
+            let (cert, pkey) = match certificate_store
+                .read_own_key_pair(opcua_crypto::ApplicationCertificateKind::RSA)
+            {
                 Ok((cert, key)) => (Some(cert), Some(key)),
                 Err(e) => {
                     tracing::error!(

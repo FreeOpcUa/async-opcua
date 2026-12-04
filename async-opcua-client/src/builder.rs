@@ -84,6 +84,14 @@ impl ClientBuilder {
         self
     }
 
+    /// Sets whether the client should regenerate its key pair if the certificate is expired,
+    /// or if only one of the certificate and private key exists. Only has an effect if
+    /// `create_sample_keypair` is set.
+    pub fn regenerate_expired_keypair(mut self, regenerate_expired_keypair: bool) -> Self {
+        self.config.regenerate_expired_keypair = regenerate_expired_keypair;
+        self
+    }
+
     /// Sets a custom client certificate path. The path is required to be provided as a partial
     /// path relative to the PKI directory. If set, this path will be used to read the client
     /// certificate from disk. The certificate can be in either the .der or .pem format.

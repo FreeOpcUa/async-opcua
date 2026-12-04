@@ -138,7 +138,7 @@ impl Server {
         let (server_certificate, server_pkey) = match certificate_store.ensure_key_pair(
             opcua_crypto::ApplicationCertificateKind::RSA,
             application_description,
-            false,
+            config.regenerate_expired_keypair,
         ) {
             Ok((cert, pkey)) => (Some(cert), Some(pkey)),
             Err(e) => {

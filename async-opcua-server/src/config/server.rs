@@ -175,6 +175,10 @@ pub struct ServerConfig {
     /// since you do not have control of the values
     #[serde(default)]
     pub create_sample_keypair: bool,
+    /// Regenerate the keypair if the certificate is expired, or if only one of the certificate
+    /// and private key exists. Only has an effect if `create_sample_keypair` is set.
+    #[serde(default)]
+    pub regenerate_expired_keypair: bool,
     /// Path to a custom certificate, to be used instead of the default .der certificate
     #[serde(default)]
     pub certificate_path: Option<PathBuf>,
@@ -382,6 +386,7 @@ impl Default for ServerConfig {
             application_uri: String::new(),
             product_uri: String::new(),
             create_sample_keypair: false,
+            regenerate_expired_keypair: false,
             certificate_path: None,
             private_key_path: None,
             pki_dir,

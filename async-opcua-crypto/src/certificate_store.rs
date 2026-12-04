@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -181,6 +181,9 @@ pub struct CertificateStore {
     rejected_capacity: FolderCapacity,
     /// Whether the trusted folder was recently found to be full.
     trusted_capacity: FolderCapacity,
+    /// Cached application key pairs, so they don't need to be read and parsed from disk
+    /// every time they are used. Updated by `ensure_key_pair` and `reload`.
+    own_key_pairs: RwLock<HashMap<ApplicationCertificateKind, (X509, PrivateKey)>>,
 }
 
 impl CertificateStore {
@@ -195,7 +198,95 @@ impl CertificateStore {
             config,
             rejected_capacity: FolderCapacity::default(),
             trusted_capacity: FolderCapacity::default(),
+            own_key_pairs: RwLock::new(HashMap::new()),
         }
+    }
+
+    fn cached_key_pair(&self, kind: ApplicationCertificateKind) -> Option<(X509, PrivateKey)> {
+        let pairs = self.own_key_pairs.read().unwrap_or_else(|e| e.into_inner());
+        pairs.get(&kind).cloned()
+    }
+
+    fn set_cached_key_pair(&self, kind: ApplicationCertificateKind, pair: &(X509, PrivateKey)) {
+        let mut pairs = self
+            .own_key_pairs
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        pairs.insert(kind, pair.clone());
+    }
+
+    fn invalidate_cached_key_pair(&self, kind: ApplicationCertificateKind) {
+        let mut pairs = self
+            .own_key_pairs
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        pairs.remove(&kind);
+    }
+
+    fn own_key_pair_paths(
+        &self,
+        kind: ApplicationCertificateKind,
+    ) -> Result<(PathBuf, PathBuf), String> {
+        let Some(path) = self.config.own_certificates.get(&kind) else {
+            return Err(format!("No configured certificate for key kind {kind:?}"));
+        };
+        Ok((
+            self.pki_path.join(&path.certificate),
+            self.pki_path.join(&path.private_key),
+        ))
+    }
+
+    /// Read the application key pair of the given kind from disk, bypassing the cache.
+    fn load_key_pair(
+        &self,
+        kind: ApplicationCertificateKind,
+    ) -> Result<(X509, PrivateKey), String> {
+        let (cert_path, key_path) = self.own_key_pair_paths(kind)?;
+        let cert = Self::read_cert(&cert_path)?;
+        let pkey = Self::read_pkey(&key_path)?;
+        Ok((cert, pkey))
+    }
+
+    /// Reload all configured application key pairs from disk.
+    ///
+    /// Use this after replacing the application certificate and/or private key on disk.
+    /// If a key pair fails to load, the previously loaded key pair of that kind is kept,
+    /// and an error is returned after attempting to reload the rest.
+    pub fn reload(&self) -> Result<(), String> {
+        let mut errors = Vec::new();
+        for kind in self.config.own_certificates.keys() {
+            match self.load_key_pair(*kind) {
+                Ok(pair) => self.set_cached_key_pair(*kind, &pair),
+                Err(e) => {
+                    error!("Failed to reload application key pair for kind {kind:?}: {e}");
+                    errors.push(format!("{kind:?}: {e}"));
+                }
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "Failed to reload application key pairs: {}",
+                errors.join(", ")
+            ))
+        }
+    }
+
+    /// Get the application certificate and private key of the given kind.
+    ///
+    /// These are loaded from disk the first time they are requested, and then cached.
+    /// Call [`CertificateStore::reload`] to pick up changes made on disk.
+    pub fn read_own_key_pair(
+        &self,
+        kind: ApplicationCertificateKind,
+    ) -> Result<(X509, PrivateKey), String> {
+        if let Some(pair) = self.cached_key_pair(kind) {
+            return Ok(pair);
+        }
+        let pair = self.load_key_pair(kind)?;
+        self.set_cached_key_pair(kind, &pair);
+        Ok(pair)
     }
 
     /// Ensure the key pair exists. If `data` is provided, this will attempt to
@@ -203,18 +294,16 @@ impl CertificateStore {
     ///
     /// If `overwrite` is true, this will overwrite the keypair if only one exists,
     /// or if it is expired.
+    ///
+    /// This always reads from disk, and updates the cached key pair used by
+    /// [`CertificateStore::read_own_key_pair`].
     pub fn ensure_key_pair(
         &self,
         kind: ApplicationCertificateKind,
         data: Option<impl Into<X509Data>>,
         overwrite: bool,
     ) -> Result<(X509, PrivateKey), String> {
-        let Some(path) = self.config.own_certificates.get(&kind) else {
-            return Err(format!("No configured certificate for key kind {kind:?}"));
-        };
-
-        let cert_path = self.pki_path.join(&path.certificate);
-        let key_path = self.pki_path.join(&path.private_key);
+        let (cert_path, key_path) = self.own_key_pair_paths(kind)?;
 
         if cert_path.exists() && key_path.exists() {
             let pkey = Self::read_pkey(&key_path)?;
@@ -222,17 +311,21 @@ impl CertificateStore {
 
             let expired = cert.not_after().is_ok_and(|c| c < Utc::now());
 
-            if expired && !overwrite {
-                warn!("Application certificate for kind {kind:?} is expired, but overwrite is false. Not regenerating keypair.");
-                return Ok((cert, pkey));
-            } else if !expired {
-                return Ok((cert, pkey));
-            } else {
-                warn!(
-                    "Application certificate for kind {kind:?} is expired. Regenerating keypair."
-                );
+            if !expired || !overwrite || data.is_none() {
+                if expired {
+                    warn!("Application certificate for kind {kind:?} is expired, but overwrite is false \
+                           or no certificate data was given. Not regenerating keypair.");
+                }
+                let pair = (cert, pkey);
+                self.set_cached_key_pair(kind, &pair);
+                return Ok(pair);
             }
+            warn!("Application certificate for kind {kind:?} is expired. Regenerating keypair.");
         }
+
+        // From here on, whatever is cached no longer matches what is on disk,
+        // or is about to be replaced.
+        self.invalidate_cached_key_pair(kind);
 
         if (cert_path.exists() || key_path.exists()) && !overwrite {
             error!("Only one of application certificate or key for kind {kind:?} exists, and overwrite is false. \
@@ -248,7 +341,10 @@ impl CertificateStore {
             ));
         };
 
-        Self::create_certificate_and_key(kind, &data.into(), overwrite, &cert_path, &key_path)
+        let pair =
+            Self::create_certificate_and_key(kind, &data.into(), overwrite, &cert_path, &key_path)?;
+        self.set_cached_key_pair(kind, &pair);
+        Ok(pair)
     }
 
     /// Create a certificate and key and store them at the given paths.
@@ -278,22 +374,14 @@ impl CertificateStore {
         Ok((cert, pkey))
     }
 
-    /// Read the applications own certificate from the certificate store.
+    /// Get the applications own certificate. See [`CertificateStore::read_own_key_pair`].
     pub fn read_own_cert(&self, kind: ApplicationCertificateKind) -> Result<X509, String> {
-        let Some(path) = self.config.own_certificates.get(&kind) else {
-            return Err(format!("No configured certificate for key kind {kind:?}"));
-        };
-
-        Self::read_cert(&self.pki_path.join(&path.certificate))
+        self.read_own_key_pair(kind).map(|(cert, _)| cert)
     }
 
-    /// Read the applications own private key from the certificate store.
+    /// Get the applications own private key. See [`CertificateStore::read_own_key_pair`].
     pub fn read_own_pkey(&self, kind: ApplicationCertificateKind) -> Result<PrivateKey, String> {
-        let Some(path) = self.config.own_certificates.get(&kind) else {
-            return Err(format!("No configured certificate for key kind {kind:?}"));
-        };
-
-        Self::read_pkey(&self.pki_path.join(&path.private_key))
+        self.read_own_key_pair(kind).map(|(_, pkey)| pkey)
     }
 
     /// Reads an X509 certificate in .def or .pem format from disk

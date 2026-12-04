@@ -318,6 +318,13 @@ impl ServerBuilder {
         self
     }
 
+    /// Regenerate the keypair if the certificate is expired, or if only one of the certificate
+    /// and private key exists. Only has an effect if `create_sample_keypair` is set.
+    pub fn regenerate_expired_keypair(mut self, regenerate_expired_keypair: bool) -> Self {
+        self.config.regenerate_expired_keypair = regenerate_expired_keypair;
+        self
+    }
+
     /// Path to a custom certificate, to be used instead of the default .der certificate
     pub fn certificate_path(mut self, certificate_path: impl Into<PathBuf>) -> Self {
         self.config.certificate_path = Some(certificate_path.into());

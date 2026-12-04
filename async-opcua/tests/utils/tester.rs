@@ -17,7 +17,7 @@ use opcua::{
 };
 use opcua_client::transport::TcpConnector;
 use opcua_core::config::Config;
-use opcua_crypto::CertificateStore;
+use opcua_crypto::{ApplicationCertificateKind, CertificateStore};
 use opcua_types::{ApplicationDescription, Error};
 use tokio::net::TcpListener;
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -243,6 +243,7 @@ pub fn copy_shared_certs(test_id: u16, desc: &ApplicationDescription) {
         std::fs::create_dir_all("certs/server").unwrap();
         std::fs::create_dir_all("certs/client").unwrap();
         CertificateStore::create_certificate_and_key(
+            ApplicationCertificateKind::RSA,
             &desc.clone().into(),
             true,
             Path::new("certs/server/cert.der"),
@@ -250,6 +251,7 @@ pub fn copy_shared_certs(test_id: u16, desc: &ApplicationDescription) {
         )
         .unwrap();
         CertificateStore::create_certificate_and_key(
+            ApplicationCertificateKind::RSA,
             &desc.clone().into(),
             true,
             Path::new("certs/client/cert.der"),

@@ -398,7 +398,7 @@ where
     /// start polling the event loop before a connection is actually established.
     pub fn build(
         self,
-        certificate_store: Arc<RwLock<CertificateStore>>,
+        certificate_store: Arc<CertificateStore>,
     ) -> Result<(Arc<Session>, ResultEventLoop<C>), Error> {
         let connector = self
             .connection_source
@@ -437,7 +437,7 @@ where
     }
 
     fn build_channel_inner(
-        certificate_store: Arc<RwLock<CertificateStore>>,
+        certificate_store: Arc<CertificateStore>,
         identity_token: IdentityToken,
         endpoint: EndpointDescription,
         config: &ClientConfig,
@@ -468,7 +468,7 @@ where
     /// This is useful if you want to manage the session lifetime yourself.
     pub fn build_channel(
         self,
-        certificate_store: Arc<RwLock<CertificateStore>>,
+        certificate_store: Arc<CertificateStore>,
     ) -> Result<AsyncSecureChannel, Error> {
         let ctx = self.make_encoding_context();
         Ok(Self::build_channel_inner(

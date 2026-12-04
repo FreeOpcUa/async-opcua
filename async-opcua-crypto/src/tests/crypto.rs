@@ -94,6 +94,90 @@ fn create_own_cert_in_pki() {
     drop(tmp_dir)
 }
 
+fn small_cert_data() -> X509Data {
+    X509Data {
+        key_size: 1024,
+        common_name: "x".to_string(),
+        organization: "x.org".to_string(),
+        organizational_unit: "x.org ops".to_string(),
+        country: "EN".to_string(),
+        state: "London".to_string(),
+        alt_host_names: vec!["host1".to_string()].into(),
+        certificate_duration_days: 60,
+    }
+}
+
+#[test]
+fn own_key_pair_is_cached_until_reload() {
+    let (tmp_dir, cert_store) = make_certificate_store();
+    let kind = ApplicationCertificateKind::RSA;
+    let (first, _) = cert_store
+        .ensure_key_pair(kind, Some(small_cert_data()), false)
+        .unwrap();
+
+    // Replace the key pair on disk behind the store's back.
+    let (second, _) = CertificateStore::create_certificate_and_key(
+        kind,
+        &small_cert_data(),
+        true,
+        &tmp_dir.path().join("own/cert.der"),
+        &tmp_dir.path().join("private/private.pem"),
+    )
+    .unwrap();
+    assert_ne!(first.thumbprint(), second.thumbprint());
+
+    // The cached pair is still used...
+    let cached = cert_store.read_own_cert(kind).unwrap();
+    assert_eq!(cached.thumbprint(), first.thumbprint());
+
+    // ...until the store is reloaded.
+    cert_store.reload().unwrap();
+    let reloaded = cert_store.read_own_cert(kind).unwrap();
+    assert_eq!(reloaded.thumbprint(), second.thumbprint());
+
+    drop(tmp_dir);
+}
+
+#[test]
+fn reload_keeps_old_key_pair_on_failure() {
+    let (tmp_dir, cert_store) = make_certificate_store();
+    let kind = ApplicationCertificateKind::RSA;
+    let (first, _) = cert_store
+        .ensure_key_pair(kind, Some(small_cert_data()), false)
+        .unwrap();
+
+    std::fs::remove_file(tmp_dir.path().join("private/private.pem")).unwrap();
+    assert!(cert_store.reload().is_err());
+    let cached = cert_store.read_own_cert(kind).unwrap();
+    assert_eq!(cached.thumbprint(), first.thumbprint());
+
+    drop(tmp_dir);
+}
+
+#[test]
+fn regenerated_key_pair_replaces_cached() {
+    let (tmp_dir, cert_store) = make_certificate_store();
+    let kind = ApplicationCertificateKind::RSA;
+    let (first, _) = cert_store
+        .ensure_key_pair(kind, Some(small_cert_data()), false)
+        .unwrap();
+
+    // With only the certificate left, ensure_key_pair with overwrite regenerates the pair.
+    std::fs::remove_file(tmp_dir.path().join("private/private.pem")).unwrap();
+    assert!(cert_store
+        .ensure_key_pair(kind, Some(small_cert_data()), false)
+        .is_err());
+    let (second, _) = cert_store
+        .ensure_key_pair(kind, Some(small_cert_data()), true)
+        .unwrap();
+    assert_ne!(first.thumbprint(), second.thumbprint());
+
+    let cached = cert_store.read_own_cert(kind).unwrap();
+    assert_eq!(cached.thumbprint(), second.thumbprint());
+
+    drop(tmp_dir);
+}
+
 #[test]
 fn test_and_reject_application_instance_cert() {
     let (tmp_dir, cert_store) = make_certificate_store();

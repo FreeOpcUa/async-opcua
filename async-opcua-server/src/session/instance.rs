@@ -11,7 +11,7 @@ use crate::authenticator::UserToken;
 use crate::identity_token::IdentityToken;
 use crate::info::ServerInfo;
 use crate::node_manager::{BrowseContinuationPoint, QueryContinuationPoint};
-use opcua_crypto::X509;
+use opcua_crypto::{PrivateKey, X509};
 use opcua_types::{
     ApplicationDescription, ByteString, MessageSecurityMode, NodeId, StatusCode, UAString,
 };
@@ -28,6 +28,12 @@ pub struct Session {
     secure_channel_id: u32,
     /// Client's certificate
     client_certificate: Option<X509>,
+    /// The server certificate returned to the client in CreateSession. This is the
+    /// certificate of the channel the session was created on, and is kept for the
+    /// lifetime of the session even if the server's certificate is reloaded.
+    server_certificate: Option<X509>,
+    /// The private key matching `server_certificate`.
+    server_private_key: Option<PrivateKey>,
     /// Authentication token for the session
     pub(super) authentication_token: NodeId,
     /// Session nonce
@@ -84,6 +90,8 @@ impl Session {
         security_policy_uri: String,
         user_identity: IdentityToken,
         client_certificate: Option<X509>,
+        server_certificate: Option<X509>,
+        server_private_key: Option<PrivateKey>,
         session_nonce: ByteString,
         session_name: UAString,
         application_description: ApplicationDescription,
@@ -96,6 +104,8 @@ impl Session {
             security_policy_uri,
             secure_channel_id,
             client_certificate,
+            server_certificate,
+            server_private_key,
             authentication_token,
             session_nonce,
             session_name,
@@ -208,6 +218,16 @@ impl Session {
     /// Get the client certificate, if it is set.
     pub fn client_certificate(&self) -> Option<&X509> {
         self.client_certificate.as_ref()
+    }
+
+    /// Get the server certificate used for this session, if it is set.
+    pub fn server_certificate(&self) -> Option<&X509> {
+        self.server_certificate.as_ref()
+    }
+
+    /// Get the server private key used for this session, if it is set.
+    pub(crate) fn server_private_key(&self) -> Option<&PrivateKey> {
+        self.server_private_key.as_ref()
     }
 
     /// Get the session nonce.

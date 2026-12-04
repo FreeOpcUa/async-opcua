@@ -135,16 +135,12 @@ impl Server {
 
         let certificate_store = CertificateStore::new(&config.pki_dir, cert_config);
 
-        let (server_certificate, server_pkey) = match certificate_store.ensure_key_pair(
+        if let Err(e) = certificate_store.ensure_key_pair(
             opcua_crypto::ApplicationCertificateKind::RSA,
             application_description,
             config.regenerate_expired_keypair,
         ) {
-            Ok((cert, pkey)) => (Some(cert), Some(pkey)),
-            Err(e) => {
-                error!("Failed to ensure application instance certificate key pair: {e}");
-                (None, None)
-            }
+            error!("Failed to ensure application instance certificate key pair: {e}");
         };
 
         config.read_x509_thumbprints();
@@ -154,6 +150,7 @@ impl Server {
         let service_level = Arc::new(AtomicU8::new(255));
 
         let type_tree = Arc::new(RwLock::new(DefaultTypeTree::new()));
+        let certificate_store = Arc::new(certificate_store);
 
         let info = ServerInfo {
             authenticator: builder
@@ -168,8 +165,7 @@ impl Server {
             start_time: ArcSwap::new(Arc::new(opcua_types::DateTime::now())),
             servers,
             config: config.clone(),
-            server_certificate,
-            server_pkey,
+            certificate_store: certificate_store.clone(),
             operational_limits: config.limits.operational.clone(),
             state: ArcSwap::new(Arc::new(ServerState::Shutdown)),
             send_buffer_size,
@@ -190,8 +186,6 @@ impl Server {
                 ..Default::default()
             },
         };
-
-        let certificate_store = Arc::new(certificate_store);
 
         let info = Arc::new(info);
         let subscriptions = Arc::new(SubscriptionCache::new(config.limits.subscriptions));

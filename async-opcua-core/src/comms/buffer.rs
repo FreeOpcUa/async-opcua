@@ -254,13 +254,11 @@ mod tests {
     use std::io::Cursor;
     use std::sync::Arc;
 
-    use parking_lot::RwLock;
-
     use super::SendBuffer;
 
     use crate::comms::secure_channel::SecureChannel;
     use crate::RequestMessage;
-    use opcua_crypto::{CertificateStore, SecureChannelRole};
+    use opcua_crypto::{CertificateStore, CertificateStoreConfig, SecureChannelRole};
     use opcua_types::StatusCode;
     use opcua_types::{
         DateTime, NodeId, ReadRequest, ReadValueId, RequestHeader, TimestampsToReturn,
@@ -269,9 +267,10 @@ mod tests {
     fn get_buffer_and_channel() -> (SendBuffer, SecureChannel) {
         let buffer = SendBuffer::new(8196, 81960, 5, true);
         let channel = SecureChannel::new(
-            Arc::new(RwLock::new(CertificateStore::new(std::path::Path::new(
-                "./pki",
-            )))),
+            Arc::new(CertificateStore::new(
+                std::path::Path::new("./pki"),
+                CertificateStoreConfig::default(),
+            )),
             SecureChannelRole::Client,
             Default::default(),
         );

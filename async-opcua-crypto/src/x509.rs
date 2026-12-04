@@ -65,7 +65,7 @@ const DEFAULT_KEYSIZE: u32 = 2048;
 const DEFAULT_COUNTRY: &str = "IE";
 const DEFAULT_STATE: &str = "Dublin";
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 /// Alternate names for an X509 certificate.
 pub struct AlternateNames {
     /// List of alternative names.
@@ -222,6 +222,7 @@ impl From<Vec<String>> for AlternateNames {
 }
 
 /// Data for constructing an X509 certificate.
+#[derive(Debug, Clone)]
 pub struct X509Data {
     /// Requested key size.
     pub key_size: u32,

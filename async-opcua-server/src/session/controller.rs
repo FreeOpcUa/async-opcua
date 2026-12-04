@@ -77,7 +77,7 @@ pub(crate) struct SessionController {
     transport: TcpTransport,
     secure_channel_state: SecureChannelState,
     session_manager: Arc<RwLock<SessionManager>>,
-    certificate_store: Arc<RwLock<CertificateStore>>,
+    certificate_store: Arc<CertificateStore>,
     message_handler: MessageHandler,
     pending_messages: FuturesUnordered<Pin<Box<PendingMessageResponse>>>,
     info: Arc<ServerInfo>,
@@ -93,7 +93,7 @@ pub(crate) struct SessionStarter<T> {
     connector: T,
     info: Arc<ServerInfo>,
     session_manager: Arc<RwLock<SessionManager>>,
-    certificate_store: Arc<RwLock<CertificateStore>>,
+    certificate_store: Arc<CertificateStore>,
     node_managers: NodeManagers,
     subscriptions: Arc<SubscriptionCache>,
 }
@@ -103,7 +103,7 @@ impl<T: Connector> SessionStarter<T> {
         connector: T,
         info: Arc<ServerInfo>,
         session_manager: Arc<RwLock<SessionManager>>,
-        certificate_store: Arc<RwLock<CertificateStore>>,
+        certificate_store: Arc<CertificateStore>,
         node_managers: NodeManagers,
         subscriptions: Arc<SubscriptionCache>,
     ) -> Self {
@@ -172,7 +172,7 @@ impl SessionController {
     fn new(
         transport: TcpTransport,
         session_manager: Arc<RwLock<SessionManager>>,
-        certificate_store: Arc<RwLock<CertificateStore>>,
+        certificate_store: Arc<CertificateStore>,
         info: Arc<ServerInfo>,
         node_managers: NodeManagers,
         subscriptions: Arc<SubscriptionCache>,

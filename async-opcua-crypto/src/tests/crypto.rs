@@ -39,7 +39,7 @@ fn cert_common_name_and_file_name() {
     let file_name = CertificateStore::cert_file_name(&x509);
     assert_eq!(
         file_name,
-        format!("CN=x [{}].der", x509.thumbprint().as_hex_string())
+        format!("CN_x [{}].der", x509.thumbprint().as_hex_string())
     );
 }
 
@@ -70,18 +70,6 @@ fn created_cert_is_self_signed() {
 }
 
 #[test]
-fn ensure_pki_path() {
-    let (tmp_dir, cert_store) = make_certificate_store();
-    let pki = cert_store.pki_path.clone();
-    for dirname in ["rejected", "trusted"].iter() {
-        let mut subdir = pki.to_path_buf();
-        subdir.push(dirname);
-        assert!(subdir.exists());
-    }
-    drop(tmp_dir);
-}
-
-#[test]
 fn create_own_cert_in_pki() {
     let args = X509Data {
         key_size: 2048,
@@ -95,30 +83,15 @@ fn create_own_cert_in_pki() {
     };
 
     let (tmp_dir, cert_store) = make_certificate_store();
-    let result = cert_store.create_and_store_application_instance_cert(&args, false);
+    let result =
+        cert_store.ensure_key_pair(ApplicationCertificateKind::RSA, Some(args.clone()), false);
     assert!(result.is_ok());
-
-    // Create again with no overwrite
-    let result = cert_store.create_and_store_application_instance_cert(&args, false);
-    assert!(result.is_err());
 
     // Create again with overwrite
-    let result = cert_store.create_and_store_application_instance_cert(&args, true);
+    let result =
+        cert_store.ensure_key_pair(ApplicationCertificateKind::RSA, Some(args.clone()), true);
     assert!(result.is_ok());
     drop(tmp_dir)
-}
-
-#[test]
-fn create_rejected_cert_in_pki() {
-    let (tmp_dir, cert_store) = make_certificate_store();
-
-    let (cert, _) = make_test_cert_1024();
-    let result = cert_store.store_rejected_cert(&cert);
-    assert!(result.is_ok());
-
-    let path = result.unwrap();
-    assert!(path.exists());
-    drop(tmp_dir);
 }
 
 #[test]
@@ -127,13 +100,62 @@ fn test_and_reject_application_instance_cert() {
 
     // Make an unrecognized cert
     let (cert, _) = make_test_cert_1024();
-    let result = cert_store.validate_or_reject_application_instance_cert(
+    let result = cert_store.validate_application_instance_cert(
         &cert,
         SecurityPolicy::Basic128Rsa15,
         None,
         None,
     );
     assert!(result.is_err());
+
+    drop(tmp_dir);
+}
+
+#[test]
+fn rejected_folder_is_limited() {
+    let tmp_dir = tempdir::TempDir::new("pki").unwrap();
+    let cert_store = CertificateStore::new(
+        tmp_dir.path(),
+        CertificateStoreConfig::default().max_rejected(2),
+    );
+    let count_rejected = || {
+        std::fs::read_dir(cert_store.rejected_certs_dir())
+            .unwrap()
+            .count()
+    };
+
+    for _ in 0..3 {
+        let (cert, _) = make_test_cert_1024();
+        let result = cert_store.validate_application_instance_cert(
+            &cert,
+            SecurityPolicy::Basic128Rsa15,
+            None,
+            None,
+        );
+        // Certificates are rejected whether or not they are stored.
+        assert_eq!(
+            result.unwrap_err().status(),
+            StatusCode::BadCertificateUntrusted
+        );
+    }
+    assert_eq!(count_rejected(), 2);
+
+    // Even after making room, the folder is assumed to still be full until
+    // it is re-checked, so nothing more is stored for now.
+    let first = std::fs::read_dir(cert_store.rejected_certs_dir())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    std::fs::remove_file(first.path()).unwrap();
+    let (cert, _) = make_test_cert_1024();
+    let _ = cert_store.validate_application_instance_cert(
+        &cert,
+        SecurityPolicy::Basic128Rsa15,
+        None,
+        None,
+    );
+    assert_eq!(count_rejected(), 1);
 
     drop(tmp_dir);
 }
@@ -148,6 +170,7 @@ fn test_and_trust_application_instance_cert() {
     // Simulate user/admin copying cert to the trusted folder
     let der = cert.to_der().unwrap();
     let mut cert_trusted_path = cert_store.trusted_certs_dir();
+    std::fs::create_dir_all(&cert_trusted_path).unwrap();
     cert_trusted_path.push(CertificateStore::cert_file_name(&cert));
     {
         println!("Writing der file to {cert_trusted_path:?}");
@@ -156,7 +179,7 @@ fn test_and_trust_application_instance_cert() {
     }
 
     // Now validate the cert was stored properly
-    let result = cert_store.validate_or_reject_application_instance_cert(
+    let result = cert_store.validate_application_instance_cert(
         &cert,
         SecurityPolicy::Basic128Rsa15,
         None,
@@ -179,6 +202,7 @@ fn test_and_reject_thumbprint_mismatch() {
     // e.g. to trick the cert store to trust an untrusted cert
     let der = cert.to_der().unwrap();
     let mut cert_trusted_path = cert_store.trusted_certs_dir();
+    std::fs::create_dir_all(&cert_trusted_path).unwrap();
     cert_trusted_path.push(CertificateStore::cert_file_name(&cert2));
     {
         let mut file = File::create(cert_trusted_path).unwrap();
@@ -186,7 +210,7 @@ fn test_and_reject_thumbprint_mismatch() {
     }
 
     // Now validate the cert was rejected because the thumbprint does not match the one on disk
-    let result = cert_store.validate_or_reject_application_instance_cert(
+    let result = cert_store.validate_application_instance_cert(
         &cert2,
         SecurityPolicy::Basic128Rsa15,
         None,

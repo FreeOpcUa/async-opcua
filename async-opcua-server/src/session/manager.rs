@@ -117,7 +117,14 @@ impl SessionManager {
             .min(request.requested_session_timeout.floor() as u64);
         let max_request_message_size = self.info.config.limits.max_message_size as u32;
 
-        let server_signature = if let Some(ref pkey) = self.info.server_pkey {
+        // Use the certificate and key of the channel, not whatever is currently in the
+        // certificate store. The client requires that the certificate returned here matches
+        // the one used to open the secure channel, and these may differ if the server
+        // certificate was reloaded since the channel was opened.
+        let server_cert = channel.cert();
+        let server_pkey = channel.private_key().cloned();
+
+        let server_signature = if let Some(pkey) = &server_pkey {
             opcua_crypto::create_signature_data(
                 pkey,
                 security_policy,
@@ -137,7 +144,10 @@ impl SessionManager {
 
         let authentication_token = NodeId::new(0, random::byte_string(32));
         let server_nonce = random::byte_string(self.info.config.session_nonce_length);
-        let server_certificate = self.info.server_certificate_as_byte_string();
+        let server_certificate = server_cert
+            .as_ref()
+            .map(|c| c.as_byte_string())
+            .unwrap_or_else(ByteString::null);
         let server_endpoints = Some(endpoints);
 
         let session = Session::create(
@@ -151,6 +161,8 @@ impl SessionManager {
             security_policy.to_uri().to_string(),
             IdentityToken::None,
             client_certificate,
+            server_cert,
+            server_pkey,
             server_nonce.clone(),
             request.session_name.clone(),
             request.client_description.clone(),
@@ -186,12 +198,13 @@ impl SessionManager {
 
     fn verify_client_signature(
         security_policy: SecurityPolicy,
-        info: &ServerInfo,
         session: &Session,
         client_signature: &SignatureData,
     ) -> Result<(), Error> {
         if let Some(client_certificate) = session.client_certificate() {
-            if let Some(ref server_certificate) = info.server_certificate {
+            // The client signs the server certificate it received in CreateSession,
+            // which is the one stored on the session.
+            if let Some(server_certificate) = session.server_certificate() {
                 opcua_crypto::verify_signature_data(
                     client_signature,
                     security_policy,
@@ -316,14 +329,14 @@ pub(crate) async fn activate_session(
     let security_mode = channel.security_mode();
     let secure_channel_id = channel.secure_channel_id();
     let server_nonce = security_policy.random_nonce();
-    let (endpoint_url, session_nonce, session_lck, info) = {
+    let (endpoint_url, session_nonce, server_cert, server_pkey, session_lck, info) = {
         let mgr = trace_read_lock!(mgr_lck);
         let Some(session_lck) = mgr.find_by_token(&request.request_header.authentication_token)
         else {
             return Err(StatusCode::BadSessionIdInvalid);
         };
 
-        let (endpoint_url, session_nonce) = {
+        let (endpoint_url, session_nonce, server_cert, server_pkey) = {
             let session = trace_read_lock!(session_lck);
             session.validate_timed_out()?;
 
@@ -341,14 +354,25 @@ pub(crate) async fn activate_session(
             if security_policy != SecurityPolicy::None {
                 SessionManager::verify_client_signature(
                     security_policy,
-                    &mgr.info,
                     &session,
                     &request.client_signature,
                 )?;
             }
-            (endpoint_url, session.session_nonce().clone())
+            (
+                endpoint_url,
+                session.session_nonce().clone(),
+                session.server_certificate().cloned(),
+                session.server_private_key().cloned(),
+            )
         };
-        (endpoint_url, session_nonce, session_lck, mgr.info.clone())
+        (
+            endpoint_url,
+            session_nonce,
+            server_cert,
+            server_pkey,
+            session_lck,
+            mgr.info.clone(),
+        )
     };
 
     let user_token = info
@@ -359,6 +383,8 @@ pub(crate) async fn activate_session(
             security_mode,
             request.user_identity_token.clone(),
             &session_nonce,
+            &server_cert,
+            &server_pkey,
         )
         .await?;
 
@@ -448,6 +474,8 @@ mod tests {
             UAString::from("opc.tcp://localhost"),
             "http://opcfoundation.org/UA/SecurityPolicy#None".to_string(),
             IdentityToken::None,
+            None,
+            None,
             None,
             initial_nonce.clone(),
             UAString::from("nonce-check-test"),

@@ -187,6 +187,11 @@ impl SecureChannel {
         self.private_key = private_key;
     }
 
+    /// Get the application private key.
+    pub fn private_key(&self) -> Option<&PrivateKey> {
+        self.private_key.as_ref()
+    }
+
     /// Get the application security mode.
     pub fn security_mode(&self) -> MessageSecurityMode {
         self.security_mode

@@ -18,7 +18,7 @@ use tracing::{error, trace};
 
 use opcua_crypto::{
     AesDerivedKeys, CertificateStore, DiffieHellmanExchange, KeySize, PrivateKey, PublicKey,
-    SecureChannelRole, SecurityPolicy, X509,
+    SecureChannelRole, SecurityPolicy, X509Data, X509,
 };
 use opcua_types::{
     status_code::StatusCode, write_bytes, write_u32, write_u8, ByteString, ChannelSecurityToken,
@@ -118,26 +118,25 @@ impl SecureChannel {
     /// Create a new secure channel with the given certificate store
     /// and role.
     pub fn new(
-        certificate_store: Arc<RwLock<CertificateStore>>,
+        certificate_store: Arc<CertificateStore>,
         role: SecureChannelRole,
         encoding_context: Arc<RwLock<ContextOwned>>,
     ) -> SecureChannel {
         let (cert, private_key) = {
-            let certificate_store = certificate_store.read();
-            let cert = match certificate_store.read_own_cert() {
+            let (cert, pkey) = match certificate_store.ensure_key_pair(
+                opcua_crypto::ApplicationCertificateKind::RSA,
+                None::<X509Data>,
+                false,
+            ) {
+                Ok((cert, key)) => (Some(cert), Some(key)),
                 Err(e) => {
-                    error!("Failed to read own certificate: {e}. Check paths, crypto won't work");
-                    None
+                    tracing::error!(
+                        "Failed to load application certificate and/or private key: {e}"
+                    );
+                    (None, None)
                 }
-                Ok(r) => Some(r),
             };
-            let pkey = match certificate_store.read_own_pkey() {
-                Err(e) => {
-                    error!("Failed to read own private key: {e}. Check paths, crypto won't work");
-                    None
-                }
-                Ok(r) => Some(r),
-            };
+
             (cert, pkey)
         };
         SecureChannel {

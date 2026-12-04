@@ -37,7 +37,7 @@ pub struct AsyncSecureChannel {
     endpoint_info: EndpointInfo,
     session_retry_policy: SessionRetryPolicy,
     pub(crate) secure_channel: Arc<RwLock<SecureChannel>>,
-    certificate_store: Arc<RwLock<CertificateStore>>,
+    certificate_store: Arc<CertificateStore>,
     transport_config: TransportConfiguration,
     state: Arc<SecureChannelState>,
     issue_channel_lock: tokio::sync::Mutex<()>,
@@ -119,16 +119,18 @@ impl AsyncSecureChannel {
     }
 
     pub(crate) fn read_own_private_key(&self) -> Option<PrivateKey> {
-        let cert_store = trace_read_lock!(self.certificate_store);
-        cert_store.read_own_pkey().ok()
+        self.certificate_store
+            .read_own_pkey(opcua_crypto::ApplicationCertificateKind::RSA)
+            .ok()
     }
 
     pub(crate) fn read_own_certificate(&self) -> Option<X509> {
-        let cert_store = trace_read_lock!(self.certificate_store);
-        cert_store.read_own_cert().ok()
+        self.certificate_store
+            .read_own_cert(opcua_crypto::ApplicationCertificateKind::RSA)
+            .ok()
     }
 
-    pub(crate) fn certificate_store(&self) -> &RwLock<CertificateStore> {
+    pub(crate) fn certificate_store(&self) -> &CertificateStore {
         &self.certificate_store
     }
 }
@@ -137,7 +139,7 @@ impl AsyncSecureChannel {
     /// Create a new client secure channel.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        certificate_store: Arc<RwLock<CertificateStore>>,
+        certificate_store: Arc<CertificateStore>,
         endpoint_info: EndpointInfo,
         session_retry_policy: SessionRetryPolicy,
         ignore_clock_skew: bool,
@@ -325,10 +327,13 @@ impl AsyncSecureChannel {
             ))
         } else {
             let (cert, key) = {
-                let certificate_store = trace_write_lock!(self.certificate_store);
                 (
-                    certificate_store.read_own_cert().ok(),
-                    certificate_store.read_own_pkey().ok(),
+                    self.certificate_store
+                        .read_own_cert(opcua_crypto::ApplicationCertificateKind::RSA)
+                        .ok(),
+                    self.certificate_store
+                        .read_own_pkey(opcua_crypto::ApplicationCertificateKind::RSA)
+                        .ok(),
                 )
             };
 

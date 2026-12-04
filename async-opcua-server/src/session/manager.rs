@@ -64,7 +64,7 @@ impl SessionManager {
     pub(crate) fn create_session(
         &mut self,
         channel: &mut SecureChannel,
-        certificate_store: &RwLock<CertificateStore>,
+        certificate_store: &CertificateStore,
         request: &CreateSessionRequest,
     ) -> Result<CreateSessionResponse, StatusCode> {
         if self.sessions.len() >= self.info.config.limits.max_sessions {
@@ -99,8 +99,7 @@ impl SessionManager {
 
         let client_certificate = if security_policy != SecurityPolicy::None {
             let cert = opcua_crypto::X509::from_byte_string(&request.client_certificate)?;
-            let store = trace_read_lock!(certificate_store);
-            store.validate_or_reject_application_instance_cert(
+            certificate_store.validate_application_instance_cert(
                 &cert,
                 security_policy,
                 None,

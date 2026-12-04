@@ -1,6 +1,6 @@
 use tempdir::TempDir;
 
-use crate::CertificateStore;
+use crate::{CertificateStore, CertificateStoreConfig};
 
 use crate::{
     x509::{AlternateNames, X509Data, X509},
@@ -12,8 +12,7 @@ const APPLICATION_HOSTNAME: &str = "testhost";
 
 fn make_certificate_store() -> (TempDir, CertificateStore) {
     let tmp_dir = TempDir::new("pki").unwrap();
-    let cert_store = CertificateStore::new(tmp_dir.path());
-    assert!(cert_store.ensure_pki_path().is_ok());
+    let cert_store = CertificateStore::new(tmp_dir.path(), CertificateStoreConfig::default());
     (tmp_dir, cert_store)
 }
 

@@ -11,6 +11,11 @@ use super::{AccessLevel, AddressSpace, HasNodeId, NodeType, Variable};
 /// Validate that the user given by `context` can read the value
 /// of the given node.
 pub fn is_readable(context: &RequestContext, node: &NodeType) -> Result<(), StatusCode> {
+    if let NodeType::Variable(variable) = node {
+        if !variable.access_level().contains(AccessLevel::CURRENT_READ) {
+            return Err(StatusCode::BadNotReadable);
+        }
+    }
     if !user_access_level(context, node).contains(AccessLevel::CURRENT_READ) {
         Err(StatusCode::BadUserAccessDenied)
     } else {
@@ -73,6 +78,21 @@ pub fn is_writable(
     }
 }
 
+/// The access level of a variable only restricts its value, so its other attributes
+/// are readable unless the authenticator denies the user access to the node.
+fn is_visible_to_user(context: &RequestContext, node: &NodeType) -> Result<(), StatusCode> {
+    let access_level = context.authenticator.effective_user_access_level(
+        &context.token,
+        AccessLevel::CURRENT_READ,
+        node.node_id(),
+    );
+    if access_level.contains(AccessLevel::CURRENT_READ) {
+        Ok(())
+    } else {
+        Err(StatusCode::BadUserAccessDenied)
+    }
+}
+
 /// Get the effective user access level for `node`.
 pub fn user_access_level(context: &RequestContext, node: &NodeType) -> AccessLevel {
     let user_access_level = if let NodeType::Variable(ref node) = node {
@@ -94,7 +114,11 @@ pub fn validate_node_read(
     context: &RequestContext,
     node_to_read: &ParsedReadValueId,
 ) -> Result<(), StatusCode> {
-    is_readable(context, node)?;
+    if node_to_read.attribute_id == AttributeId::Value {
+        is_readable(context, node)?;
+    } else {
+        is_visible_to_user(context, node)?;
+    }
 
     if node_to_read.attribute_id != AttributeId::Value
         && node_to_read.index_range != NumericRange::None

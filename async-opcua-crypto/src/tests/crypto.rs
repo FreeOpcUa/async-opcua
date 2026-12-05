@@ -83,13 +83,21 @@ fn create_own_cert_in_pki() {
     };
 
     let (tmp_dir, cert_store) = make_certificate_store();
-    let result =
-        cert_store.ensure_key_pair(ApplicationCertificateKind::RSA, Some(args.clone()), false);
+    let result = cert_store.ensure_key_pair(
+        ApplicationCertificateKind::RSA,
+        Some(args.clone()),
+        false,
+        None,
+    );
     assert!(result.is_ok());
 
     // Create again with overwrite
-    let result =
-        cert_store.ensure_key_pair(ApplicationCertificateKind::RSA, Some(args.clone()), true);
+    let result = cert_store.ensure_key_pair(
+        ApplicationCertificateKind::RSA,
+        Some(args.clone()),
+        true,
+        None,
+    );
     assert!(result.is_ok());
     drop(tmp_dir)
 }
@@ -112,7 +120,7 @@ fn own_key_pair_is_cached_until_reload() {
     let (tmp_dir, cert_store) = make_certificate_store();
     let kind = ApplicationCertificateKind::RSA;
     let (first, _) = cert_store
-        .ensure_key_pair(kind, Some(small_cert_data()), false)
+        .ensure_key_pair(kind, Some(small_cert_data()), false, None)
         .unwrap();
 
     // Replace the key pair on disk behind the store's back.
@@ -143,7 +151,7 @@ fn reload_keeps_old_key_pair_on_failure() {
     let (tmp_dir, cert_store) = make_certificate_store();
     let kind = ApplicationCertificateKind::RSA;
     let (first, _) = cert_store
-        .ensure_key_pair(kind, Some(small_cert_data()), false)
+        .ensure_key_pair(kind, Some(small_cert_data()), false, None)
         .unwrap();
 
     std::fs::remove_file(tmp_dir.path().join("private/private.pem")).unwrap();
@@ -159,16 +167,16 @@ fn regenerated_key_pair_replaces_cached() {
     let (tmp_dir, cert_store) = make_certificate_store();
     let kind = ApplicationCertificateKind::RSA;
     let (first, _) = cert_store
-        .ensure_key_pair(kind, Some(small_cert_data()), false)
+        .ensure_key_pair(kind, Some(small_cert_data()), false, None)
         .unwrap();
 
     // With only the certificate left, ensure_key_pair with overwrite regenerates the pair.
     std::fs::remove_file(tmp_dir.path().join("private/private.pem")).unwrap();
     assert!(cert_store
-        .ensure_key_pair(kind, Some(small_cert_data()), false)
+        .ensure_key_pair(kind, Some(small_cert_data()), false, None)
         .is_err());
     let (second, _) = cert_store
-        .ensure_key_pair(kind, Some(small_cert_data()), true)
+        .ensure_key_pair(kind, Some(small_cert_data()), true, None)
         .unwrap();
     assert_ne!(first.thumbprint(), second.thumbprint());
 
@@ -619,4 +627,132 @@ fn from_der_reads_the_first_certificate_of_a_chain() {
 
     assert_eq!(read.subject_name(), leaf.subject_name());
     assert_eq!(read.to_der().unwrap(), leaf.to_der().unwrap());
+}
+
+fn cert_data_with_uri(uri: &str) -> X509Data {
+    let mut alt_host_names = crate::x509::AlternateNames::new();
+    alt_host_names.add_uri(uri);
+    alt_host_names.add_dns("host1");
+    X509Data {
+        alt_host_names,
+        ..small_cert_data()
+    }
+}
+
+#[test]
+fn mismatched_key_pair_is_unusable_unless_regenerated() {
+    let (tmp_dir, cert_store) = make_certificate_store();
+    let kind = ApplicationCertificateKind::RSA;
+    let (first, _) = cert_store
+        .ensure_key_pair(kind, Some(small_cert_data()), false, None)
+        .unwrap();
+
+    // Replace the private key with one that belongs to a different certificate.
+    let other_key = tmp_dir.path().join("other.pem");
+    CertificateStore::create_certificate_and_key(
+        kind,
+        &small_cert_data(),
+        true,
+        &tmp_dir.path().join("other.der"),
+        &other_key,
+    )
+    .unwrap();
+    std::fs::copy(&other_key, tmp_dir.path().join("private/private.pem")).unwrap();
+
+    // Without overwrite, the pair is rejected, and nothing is cached.
+    let err = cert_store
+        .ensure_key_pair(kind, Some(small_cert_data()), false, None)
+        .unwrap_err();
+    assert!(err.contains("does not belong"), "{err}");
+    assert!(cert_store.read_own_cert(kind).is_err());
+
+    // With overwrite, a new matching pair is created.
+    let (cert, pkey) = cert_store
+        .ensure_key_pair(kind, Some(small_cert_data()), true, None)
+        .unwrap();
+    assert_ne!(cert.thumbprint(), first.thumbprint());
+    assert!(cert.public_key().unwrap().value == pkey.to_public_key().value);
+
+    drop(tmp_dir);
+}
+
+#[test]
+fn application_uri_mismatch_is_used_unless_regenerated() {
+    let (tmp_dir, cert_store) = make_certificate_store();
+    let kind = ApplicationCertificateKind::RSA;
+    let (old, _) = cert_store
+        .ensure_key_pair(kind, Some(cert_data_with_uri("urn:old")), false, None)
+        .unwrap();
+
+    // The configured URI changed. Without overwrite, the old certificate is still used.
+    let (cert, _) = cert_store
+        .ensure_key_pair(
+            kind,
+            Some(cert_data_with_uri("urn:new")),
+            false,
+            Some("urn:new"),
+        )
+        .unwrap();
+    assert_eq!(cert.thumbprint(), old.thumbprint());
+
+    // With overwrite, a certificate with the new URI is created.
+    let (cert, _) = cert_store
+        .ensure_key_pair(
+            kind,
+            Some(cert_data_with_uri("urn:new")),
+            true,
+            Some("urn:new"),
+        )
+        .unwrap();
+    assert_ne!(cert.thumbprint(), old.thumbprint());
+    assert!(cert.is_application_uri_valid("urn:new").is_ok());
+
+    // A matching certificate is not regenerated, even with overwrite.
+    let (again, _) = cert_store
+        .ensure_key_pair(
+            kind,
+            Some(cert_data_with_uri("urn:new")),
+            true,
+            Some("urn:new"),
+        )
+        .unwrap();
+    assert_eq!(again.thumbprint(), cert.thumbprint());
+
+    drop(tmp_dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn private_key_is_only_accessible_by_owner() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (tmp_dir, _) = make_certificate_store();
+    let kind = ApplicationCertificateKind::RSA;
+    let cert_path = tmp_dir.path().join("own/cert.der");
+    let key_path = tmp_dir.path().join("private/private.pem");
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+    CertificateStore::create_certificate_and_key(
+        kind,
+        &small_cert_data(),
+        false,
+        &cert_path,
+        &key_path,
+    )
+    .unwrap();
+    assert_eq!(mode(&key_path), 0o600);
+
+    // An existing key file with looser permissions is restricted when overwritten.
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    CertificateStore::create_certificate_and_key(
+        kind,
+        &small_cert_data(),
+        true,
+        &cert_path,
+        &key_path,
+    )
+    .unwrap();
+    assert_eq!(mode(&key_path), 0o600);
+
+    drop(tmp_dir);
 }

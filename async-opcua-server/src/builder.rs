@@ -318,10 +318,12 @@ impl ServerBuilder {
         self
     }
 
-    /// Regenerate the keypair if the certificate is expired, or if only one of the certificate
-    /// and private key exists. Only has an effect if `create_sample_keypair` is set.
-    pub fn regenerate_expired_keypair(mut self, regenerate_expired_keypair: bool) -> Self {
-        self.config.regenerate_expired_keypair = regenerate_expired_keypair;
+    /// Regenerate the key pair if it is not usable as it is: if the certificate is expired, does
+    /// not contain the configured application URI, or does not belong to the private key, or if
+    /// only one of the certificate and private key exists. Only has an effect if
+    /// `create_sample_keypair` is set.
+    pub fn regenerate_unusable_keypair(mut self, regenerate_unusable_keypair: bool) -> Self {
+        self.config.regenerate_unusable_keypair = regenerate_unusable_keypair;
         self
     }
 

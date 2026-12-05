@@ -369,9 +369,9 @@ mod tests {
                 max_history_continuation_points: 500,
                 max_query_continuation_points: 500,
                 max_sessions: 20,
-                max_sessions_per_channel: 0,
-                max_sessions_per_user: 0,
-                max_anonymous_sessions: 0,
+                max_sessions_per_channel: 3,
+                max_sessions_per_user: 4,
+                max_anonymous_sessions: 10,
                 subscriptions: SubscriptionLimits {
                     max_subscriptions_per_session: 100,
                     max_pending_publish_requests: 20,

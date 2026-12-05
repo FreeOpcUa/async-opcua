@@ -25,7 +25,10 @@ pub fn is_writable(
     node: &NodeType,
     attribute_id: AttributeId,
 ) -> Result<(), StatusCode> {
-    if let (NodeType::Variable(_), AttributeId::Value) = (node, attribute_id) {
+    if let (NodeType::Variable(variable), AttributeId::Value) = (node, attribute_id) {
+        if !variable.access_level().contains(AccessLevel::CURRENT_WRITE) {
+            return Err(StatusCode::BadNotWritable);
+        }
         if !user_access_level(context, node).contains(AccessLevel::CURRENT_WRITE) {
             return Err(StatusCode::BadUserAccessDenied);
         }

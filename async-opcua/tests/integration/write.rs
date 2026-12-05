@@ -534,7 +534,7 @@ async fn write_invalid() {
     assert_eq!(r[0], StatusCode::BadTypeMismatch);
     assert_eq!(r[1], StatusCode::BadNotWritable);
     assert_eq!(r[2], StatusCode::BadNotWritable);
-    assert_eq!(r[3], StatusCode::BadUserAccessDenied);
+    assert_eq!(r[3], StatusCode::BadNotWritable);
 }
 
 #[tokio::test]
@@ -586,6 +586,45 @@ async fn write_value_of_wrong_data_type() {
     assert_eq!(r[5], StatusCode::BadTypeMismatch);
     assert_eq!(r[6], StatusCode::Good);
     assert_eq!(r[7], StatusCode::BadTypeMismatch);
+}
+
+#[tokio::test]
+async fn write_value_without_write_access() {
+    let (tester, nm, session) = setup().await;
+
+    let add_double = |access_level, user_access_level| {
+        let id = nm.inner().next_node_id();
+        nm.inner().add_node(
+            nm.address_space(),
+            tester.handle.type_tree(),
+            VariableBuilder::new(&id, "TestVar", "TestVar")
+                .data_type(DataTypeId::Double)
+                .value(1.5)
+                .access_level(access_level)
+                .user_access_level(user_access_level)
+                .build()
+                .into(),
+            &ObjectId::ObjectsFolder.into(),
+            &ReferenceTypeId::Organizes.into(),
+            Some(&VariableTypeId::BaseDataVariableType.into()),
+            Vec::new(),
+        );
+        id
+    };
+    let read_write = AccessLevel::CURRENT_READ | AccessLevel::CURRENT_WRITE;
+    let read_only = add_double(AccessLevel::CURRENT_READ, read_write);
+    let denied_to_user = add_double(read_write, AccessLevel::CURRENT_READ);
+
+    let r = session
+        .write(&[
+            write_value(AttributeId::Value, 2.5, &read_only),
+            write_value(AttributeId::Value, 2.5, &denied_to_user),
+        ])
+        .await
+        .unwrap();
+
+    assert_eq!(r[0], StatusCode::BadNotWritable);
+    assert_eq!(r[1], StatusCode::BadUserAccessDenied);
 }
 
 #[tokio::test]

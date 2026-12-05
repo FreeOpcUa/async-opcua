@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicU32, Ordering},
         Arc,
@@ -33,6 +33,7 @@ pub(super) fn next_session_id() -> (NodeId, u32) {
 /// Manages all sessions on the server.
 pub struct SessionManager {
     sessions: HashMap<NodeId, Arc<RwLock<Session>>>,
+    sessions_by_channel_id: HashMap<u32, HashSet<NodeId>>,
     info: Arc<ServerInfo>,
     notify: Arc<Notify>,
 }
@@ -41,6 +42,7 @@ impl SessionManager {
     pub(crate) fn new(info: Arc<ServerInfo>, notify: Arc<Notify>) -> Self {
         Self {
             sessions: Default::default(),
+            sessions_by_channel_id: HashMap::new(),
             info,
             notify,
         }
@@ -49,6 +51,24 @@ impl SessionManager {
     /// Get a session by its authentication token.
     pub fn find_by_token(&self, authentication_token: &NodeId) -> Option<Arc<RwLock<Session>>> {
         Self::find_by_token_int(&self.sessions, authentication_token)
+    }
+
+    /// Remove and close all sessions created on the given channel that were never activated.
+    pub(crate) fn clean_inactive_for_channel(&mut self, channel_id: u32) {
+        let Some(ids) = self.sessions_by_channel_id.remove(&channel_id) else {
+            return;
+        };
+
+        for id in ids {
+            let is_inactive = self
+                .sessions
+                .get(&id)
+                .is_some_and(|s| !trace_read_lock!(s).is_activated());
+            if is_inactive {
+                info!("Closing session {id}, which was never activated before its channel closed");
+                self.remove_session(&id);
+            }
+        }
     }
 
     fn find_by_token_int(
@@ -79,6 +99,20 @@ impl SessionManager {
         // Find matching end points for this url
         if request.endpoint_url.is_empty() {
             error!("Create session was passed an null endpoint url");
+            return Err(StatusCode::BadTcpEndpointUrlInvalid);
+        }
+
+        if !self.info.endpoint_exists(
+            request.endpoint_url.as_ref(),
+            channel.security_policy(),
+            channel.security_mode(),
+        ) {
+            error!(
+                "create_session, Endpoint dues not exist for requested url & mode {}, {:?} / {:?}",
+                request.endpoint_url,
+                channel.security_policy(),
+                channel.security_mode()
+            );
             return Err(StatusCode::BadTcpEndpointUrlInvalid);
         }
 
@@ -173,6 +207,10 @@ impl SessionManager {
         let session_id = session.session_id().clone();
         self.sessions
             .insert(session_id.clone(), Arc::new(RwLock::new(session)));
+        self.sessions_by_channel_id
+            .entry(channel.secure_channel_id())
+            .or_default()
+            .insert(session_id.clone());
 
         // Increment metrics.
         self.info
@@ -228,18 +266,51 @@ impl SessionManager {
     }
 
     pub(crate) fn expire_session(&mut self, id: &NodeId) {
-        let Some(session) = self.sessions.remove(id) else {
+        if self.remove_session(id).is_some() {
+            self.info.diagnostics.inc_session_timeout_count();
+            info!("Session {id} has expired, removing it from the session map. Subscriptions will remain until they individually expire");
+        }
+    }
+
+    fn remove_from_channel_index(&mut self, channel_id: u32, session_id: &NodeId) {
+        if let Some(ids) = self.sessions_by_channel_id.get_mut(&channel_id) {
+            ids.remove(session_id);
+            if ids.is_empty() {
+                self.sessions_by_channel_id.remove(&channel_id);
+            }
+        }
+    }
+
+    /// Update the channel index after a session was activated on a new channel.
+    ///
+    /// The session's current channel is read again here, under the manager lock, since
+    /// the session may have been moved again or removed after it was activated.
+    fn move_session_channel(&mut self, session_id: &NodeId, old_channel: u32) {
+        self.remove_from_channel_index(old_channel, session_id);
+        let Some(session) = self.sessions.get(session_id) else {
             return;
         };
+        let current_channel = trace_read_lock!(session).secure_channel_id();
+        self.sessions_by_channel_id
+            .entry(current_channel)
+            .or_default()
+            .insert(session_id.clone());
+    }
+
+    /// Remove and close a session, return whether it existed.
+    pub(crate) fn remove_session(&mut self, session_id: &NodeId) -> Option<Arc<RwLock<Session>>> {
+        let session = self.sessions.remove(session_id)?;
         self.info
             .diagnostics
             .set_current_session_count(self.sessions.len() as u32);
-        self.info.diagnostics.inc_session_timeout_count();
 
-        info!("Session {id} has expired, removing it from the session map. Subscriptions will remain until they individually expire");
+        {
+            let mut session_l = trace_write_lock!(session);
+            self.remove_from_channel_index(session_l.secure_channel_id(), session_id);
+            session_l.close();
+        }
 
-        let mut session = trace_write_lock!(session);
-        session.close();
+        Some(session)
     }
 
     pub(crate) fn check_session_expiry(&self) -> (Instant, Vec<NodeId>) {
@@ -287,14 +358,7 @@ pub(crate) async fn close_session(
         };
 
         info!("Closed session with ID {}", session_id);
-        let session = mgr.sessions.remove(&session_id).unwrap();
-        {
-            let mut session_lck = trace_write_lock!(session);
-            session_lck.close();
-        }
-        mgr.info
-            .diagnostics
-            .set_current_session_count(mgr.sessions.len() as u32);
+        let session = mgr.remove_session(&session_id).unwrap();
         (session, id, token)
     };
 
@@ -388,8 +452,9 @@ pub(crate) async fn activate_session(
         )
         .await?;
 
-    let (server_nonce, session_id) = {
+    let (server_nonce, session_id, session_node_id, old_channel_id) = {
         let mut session = trace_write_lock!(session_lck);
+        let old_channel_id = session.secure_channel_id();
 
         if !session.is_activated() && session.secure_channel_id() != secure_channel_id {
             error!("activate session, rejected secure channel id {} for inactive session does not match one used to create session, {}", secure_channel_id, session.secure_channel_id());
@@ -424,8 +489,17 @@ pub(crate) async fn activate_session(
         (
             session.session_nonce().clone(),
             session.session_id_numeric(),
+            session.session_id().clone(),
+            old_channel_id,
         )
     };
+
+    if old_channel_id != secure_channel_id {
+        // The session was transferred to this channel, keep the channel index up to date.
+        // This must happen after releasing the session lock, since the manager lock is
+        // always taken before session locks.
+        trace_write_lock!(mgr_lck).move_session_channel(&session_node_id, old_channel_id);
+    }
 
     let namespaces = handler.get_namespaces_for_user(session_lck.clone(), session_id, user_token);
     {

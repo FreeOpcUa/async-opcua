@@ -221,6 +221,8 @@ impl ServerStatusWrapper {
 
     /// Get the full status object as an extension object.
     pub fn full_status_obj(&self) -> ExtensionObject {
-        ExtensionObject::from_message(self.status.lock().clone())
+        let mut status = self.status.lock();
+        status.current_time = DateTime::now();
+        ExtensionObject::from_message(status.clone())
     }
 }

@@ -492,7 +492,7 @@ pub(crate) async fn close_session(
 /// where no lock was held on `session`). See `activate_session`'s own use of this.
 /// Whether two certificates are the same, comparing their DER encoding.
 /// Two missing certificates are considered the same.
-fn same_certificate(a: Option<&X509>, b: Option<&X509>) -> bool {
+pub(super) fn same_certificate(a: Option<&X509>, b: Option<&X509>) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some(a), Some(b)) => match (a.to_der(), b.to_der()) {

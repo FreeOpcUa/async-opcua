@@ -1016,3 +1016,69 @@ async fn full_server_evicts_oldest_unactivated_session() {
         .unwrap_err();
     assert_eq!(err.status(), StatusCode::BadTooManySessions);
 }
+
+/// Try to open a secure channel with the given endpoint description, which need not be
+/// one the server offers, returning the error the server responds with.
+async fn open_channel_error(tester: &Tester, endpoint: EndpointDescription) -> Error {
+    let channel = tester
+        .client
+        .session_builder()
+        .connect_to_endpoint_directly(endpoint)
+        .unwrap()
+        .build_channel(tester.client.certificate_store().clone())
+        .unwrap();
+    let connector = TcpConnector::new(&tester.endpoint()).unwrap();
+    match channel.connect_no_retry(&connector).await {
+        Ok(_) => panic!("Secure channel should have been rejected"),
+        Err(e) => e,
+    }
+}
+
+/// Part 4, 5.6.2.3: OpenSecureChannel is rejected with Bad_SecurityPolicyRejected or
+/// Bad_SecurityModeRejected if no endpoint offers the requested policy, or mode.
+#[tokio::test]
+async fn open_secure_channel_requires_offered_security() {
+    let mut server = test_server();
+    server
+        .config_mut()
+        .endpoints
+        .retain(|k, _| k == "none" || k == "basic256sha256_sign");
+    let tester = Tester::new(server, false).await;
+
+    let endpoints = tester
+        .client
+        .get_server_endpoints_from_url(&tester.endpoint() as &str)
+        .await
+        .unwrap();
+    let sign = endpoints
+        .iter()
+        .find(|e| {
+            e.security_policy_uri.as_ref() == SecurityPolicy::Basic256Sha256.to_uri()
+                && e.security_mode == MessageSecurityMode::Sign
+        })
+        .expect("server should offer Basic256Sha256 / Sign")
+        .clone();
+
+    // The policy is offered, but not with this mode.
+    let mut wrong_mode = sign.clone();
+    wrong_mode.security_mode = MessageSecurityMode::SignAndEncrypt;
+    let err = open_channel_error(&tester, wrong_mode).await;
+    assert_eq!(err.status(), StatusCode::BadSecurityModeRejected);
+
+    // The policy is not offered at all.
+    let mut wrong_policy = sign.clone();
+    wrong_policy.security_policy_uri = SecurityPolicy::Aes128Sha256RsaOaep.to_uri().into();
+    let err = open_channel_error(&tester, wrong_policy).await;
+    assert_eq!(err.status(), StatusCode::BadSecurityPolicyRejected);
+
+    // The offered combination still works.
+    let mut tester = tester;
+    tester
+        .connect_and_wait(
+            SecurityPolicy::Basic256Sha256,
+            MessageSecurityMode::Sign,
+            IdentityToken::Anonymous,
+        )
+        .await
+        .unwrap();
+}

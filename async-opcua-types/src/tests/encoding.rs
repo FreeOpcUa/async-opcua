@@ -602,21 +602,37 @@ fn null_array() {
     let ctx_f = ContextOwned::default();
     let ctx = ctx_f.context();
     let mut stream = Cursor::new(vec);
-    let mask = EncodingMask::BOOLEAN | EncodingMask::ARRAY_MASK;
+    let mask = EncodingMask::BOOLEAN | EncodingMask::ARRAY_VALUES_BIT;
     mask.encode(&mut stream, &ctx).unwrap();
     let length = 0i32;
     length.encode(&mut stream, &ctx).unwrap();
     let actual = stream.into_inner();
-    let mut stream = Cursor::new(actual);
+    let mut stream = Cursor::new(actual.clone());
     let arr = Variant::decode(&mut stream, &ctx).unwrap();
     assert_eq!(
         arr,
         Variant::Array(Box::new(Array {
             value_type: VariantScalarTypeId::Boolean,
             values: Vec::new(),
-            dimensions: Some(Vec::new())
+            dimensions: None
         }))
     );
+    assert_eq!(serialize_as_stream(arr).into_inner(), actual);
+}
+
+#[test]
+fn empty_array_with_dimensions_is_read_completely() {
+    let ctx_f = ContextOwned::default();
+    let ctx = ctx_f.context();
+    let mut stream = Cursor::new(Vec::new());
+    let mask = EncodingMask::BOOLEAN | EncodingMask::ARRAY_MASK;
+    mask.encode(&mut stream, &ctx).unwrap();
+    0i32.encode(&mut stream, &ctx).unwrap();
+    Some(vec![0u32]).encode(&mut stream, &ctx).unwrap();
+    let length = stream.position();
+    let mut stream = Cursor::new(stream.into_inner());
+    Variant::decode(&mut stream, &ctx).unwrap();
+    assert_eq!(stream.position(), length);
 }
 
 #[test]

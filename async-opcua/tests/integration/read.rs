@@ -1478,3 +1478,56 @@ async fn read_server_status_has_a_current_time() {
     let age = DateTime::now().as_chrono() - status.current_time.as_chrono();
     assert!(age < TimeDelta::seconds(1), "current time is {age} old");
 }
+
+#[tokio::test]
+async fn read_variable_without_read_access() {
+    let (tester, nm, session) = setup().await;
+
+    let add_variable = |access_level, user_access_level| {
+        let id = nm.inner().next_node_id();
+        nm.inner().add_node(
+            nm.address_space(),
+            tester.handle.type_tree(),
+            VariableBuilder::new(&id, "TestVar", "TestVar")
+                .data_type(DataTypeId::Int32)
+                .value(1)
+                .access_level(access_level)
+                .user_access_level(user_access_level)
+                .build()
+                .into(),
+            &ObjectId::ObjectsFolder.into(),
+            &ReferenceTypeId::Organizes.into(),
+            Some(&VariableTypeId::BaseDataVariableType.into()),
+            Vec::new(),
+        );
+        id
+    };
+    let read_write = AccessLevel::CURRENT_READ | AccessLevel::CURRENT_WRITE;
+    let write_only = add_variable(AccessLevel::CURRENT_WRITE, AccessLevel::CURRENT_WRITE);
+    let denied_to_user = add_variable(read_write, AccessLevel::CURRENT_WRITE);
+
+    let r = session
+        .read(
+            &[
+                read_value_id(AttributeId::Value, &write_only),
+                read_value_id(AttributeId::Value, &denied_to_user),
+                read_value_id(AttributeId::AccessLevel, &write_only),
+                read_value_id(AttributeId::UserAccessLevel, &denied_to_user),
+            ],
+            TimestampsToReturn::Both,
+            0.0,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(r[0].status, Some(StatusCode::BadNotReadable));
+    assert_eq!(r[1].status, Some(StatusCode::BadUserAccessDenied));
+    assert_eq!(
+        r[2].value,
+        Some(Variant::Byte(AccessLevel::CURRENT_WRITE.bits()))
+    );
+    assert_eq!(
+        r[3].value,
+        Some(Variant::Byte(AccessLevel::CURRENT_WRITE.bits()))
+    );
+}

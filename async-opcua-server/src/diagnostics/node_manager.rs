@@ -658,6 +658,7 @@ impl NodeManager for DiagnosticsNodeManager {
                     DiagnosticsNode::Namespace(ns) => {
                         let namespaces =
                             lazy_namespaces.get_or_insert_with(|| self.namespaces(context));
+                        node.set_status(StatusCode::Good);
                         self.browse_namespace_node(node, &type_tree, namespaces, &ns);
                     }
                 }

@@ -221,7 +221,7 @@ impl BrowseNode {
             node_class_mask: point.node_class_mask,
             result_mask: point.result_mask,
             references: Vec::new(),
-            status_code: StatusCode::BadNodeIdUnknown,
+            status_code: StatusCode::Good,
             input_continuation_point: Some(point.continuation_point),
             next_continuation_point: None,
             max_references_per_node: point.max_references_per_node,

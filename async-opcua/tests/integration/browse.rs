@@ -665,3 +665,119 @@ async fn test_recursive_browser_multi_hit() {
     // Note: This value is expected to change with new versions of the standard.
     assert_eq!(rs.len(), 2247);
 }
+
+#[tokio::test]
+async fn browse_unknown_node() {
+    let (_tester, nm, session) = setup().await;
+
+    let unknown_core_node = NodeId::new(0, "DoesNotExist");
+    let unknown_custom_node = nm.inner().next_node_id();
+    let r = session
+        .browse(
+            &[
+                hierarchical_desc(unknown_core_node),
+                hierarchical_desc(unknown_custom_node),
+            ],
+            1000,
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(r[0].status_code, StatusCode::BadNodeIdUnknown);
+    assert_eq!(r[1].status_code, StatusCode::BadNodeIdUnknown);
+}
+
+#[tokio::test]
+async fn browse_continuation_point_cross_node_manager() {
+    let (tester, nm, session) = setup().await;
+
+    let id = nm.inner().next_node_id();
+    nm.inner().add_node(
+        nm.address_space(),
+        tester.handle.type_tree(),
+        ObjectBuilder::new(&id, "TestObj", "TestObj").build().into(),
+        &ObjectId::ObjectsFolder.into(),
+        &ReferenceTypeId::Organizes.into(),
+        Some(&ObjectTypeId::BaseObjectType.into()),
+        Vec::new(),
+    );
+
+    let desc = hierarchical_desc(ObjectId::ObjectsFolder.into());
+    let all_at_once = session
+        .browse(std::slice::from_ref(&desc), 1000, None)
+        .await
+        .unwrap();
+    let expected = all_at_once[0].references.clone().unwrap_or_default().len();
+    assert!(expected >= 2);
+
+    let mut result = session.browse(&[desc], 1, None).await.unwrap().remove(0);
+    let mut found = 0;
+    loop {
+        assert_eq!(result.status_code, StatusCode::Good);
+        found += result.references.unwrap_or_default().len();
+        if result.continuation_point.is_null() {
+            break;
+        }
+        result = session
+            .browse_next(false, &[result.continuation_point])
+            .await
+            .unwrap()
+            .remove(0);
+    }
+    assert_eq!(found, expected);
+}
+
+#[tokio::test]
+async fn browse_continuation_point_keeps_order() {
+    let (_tester, _nm, session) = setup().await;
+
+    let desc = hierarchical_desc(ObjectId::Server.into());
+    let all_at_once = session.browse(&[desc.clone()], 1000, None).await.unwrap();
+    let expected = all_at_once[0].references.clone().unwrap();
+
+    let mut result = session.browse(&[desc], 5, None).await.unwrap().remove(0);
+    let mut found = result.references.take().unwrap();
+    while !result.continuation_point.is_null() {
+        result = session
+            .browse_next(false, &[result.continuation_point])
+            .await
+            .unwrap()
+            .remove(0);
+        found.extend(result.references.take().unwrap());
+    }
+
+    assert_eq!(found, expected);
+}
+
+#[tokio::test]
+async fn browse_namespace_metadata_node() {
+    let (_tester, _nm, session) = setup().await;
+
+    let namespaces = session
+        .browse(
+            &[hierarchical_desc(ObjectId::Server_Namespaces.into())],
+            1000,
+            None,
+        )
+        .await
+        .unwrap();
+    let metadata_node = namespaces[0]
+        .references
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|r| r.node_id.node_id.namespace != 0)
+        .unwrap()
+        .node_id
+        .node_id
+        .clone();
+
+    let r = session
+        .browse(&[hierarchical_desc(metadata_node)], 1000, None)
+        .await
+        .unwrap();
+
+    assert_eq!(r[0].status_code, StatusCode::Good);
+    assert!(!r[0].references.as_ref().unwrap().is_empty());
+}

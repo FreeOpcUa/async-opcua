@@ -127,26 +127,41 @@ pub(super) fn generate_json_decode_impl(strct: EncodingStruct) -> syn::Result<To
         items.extend(quote! {
             let mut #ident = None;
         });
-        if is_header {
+        let mut body = if is_header {
             let ty = Ident::new(&name, Span::call_site());
-            items_match.extend(quote! {
-                #name => {
+            quote! {
+                {
                     let __v: opcua::types::#ty = opcua::types::json::JsonDecodable::decode(stream, ctx)?;
                     __request_handle = Some(__v.request_handle);
-                    #ident = Some(__v);
-                },
-            });
+                    Some(__v)
+                }
+            }
         } else if has_header {
-            items_match.extend(quote! {
-                #name => #ident = Some(opcua::types::json::JsonDecodable::decode(stream, ctx)
-                    .map_err(|e| e.maybe_with_request_handle(__request_handle))?
-                ),
-            });
+            quote! {
+                {
+                    Some(opcua::types::json::JsonDecodable::decode(stream, ctx)
+                        .map_err(|e| e.maybe_with_request_handle(__request_handle))?)
+                }
+            }
         } else {
-            items_match.extend(quote! {
-                #name => #ident = Some(opcua::types::json::JsonDecodable::decode(stream, ctx)?),
-            });
+            quote! {
+                {
+                    Some(opcua::types::json::JsonDecodable::decode(stream, ctx)?)
+                }
+            }
+        };
+        if field.attr.recursive {
+            body = quote! {
+                {
+                    let __l = ctx.options().depth_lock()?;
+                    #body
+                }
+            };
         }
+
+        items_match.extend(quote! {
+            #name => #ident = #body,
+        });
 
         if field.attr.no_default {
             let err = format!("Missing required field {name}");

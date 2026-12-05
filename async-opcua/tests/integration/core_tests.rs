@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use bytes::BytesMut;
 use log::debug;
 use opcua::{
-    client::{ClientBuilder, IdentityToken},
+    client::{ClientBuilder, IdentityToken, UARequest},
     core::comms::tcp_codec::{Message, TcpCodec},
     core::config::Config,
     crypto::{CertificateStore, SecurityPolicy, Thumbprint, X509},
@@ -20,7 +20,11 @@ use opcua::{
         TimestampsToReturn, VariableId, Variant,
     },
 };
-use opcua_client::IssuedTokenWrapper;
+use opcua_client::{
+    services::{CreateSession, Read},
+    transport::{AsyncSecureChannel, TcpConnector, TransportPollResult},
+    IssuedTokenWrapper,
+};
 use opcua_server::{
     authenticator::{
         issued_token_security_policy, user_pass_security_policy_id, AuthManager, Password,
@@ -28,7 +32,9 @@ use opcua_server::{
     },
     ServerBuilder, ServerEndpoint,
 };
-use opcua_types::{ByteString, Error, UAString, UserTokenPolicy, UserTokenType};
+use opcua_types::{
+    ByteString, EndpointDescription, Error, UAString, UserTokenPolicy, UserTokenType,
+};
 use tokio::{
     io::AsyncReadExt,
     net::{TcpListener, TcpStream},
@@ -866,6 +872,212 @@ async fn issued_token_test() {
             ))],
             TimestampsToReturn::Both,
             0.0,
+        )
+        .await
+        .unwrap();
+}
+
+/// Open a bare secure channel to the test server, with no session. Requests on it must be
+/// built manually. This is needed to send CreateSession manually, since that also updates
+/// the auth token the channel uses, which would break a session managed by `Session`.
+async fn bare_channel(tester: &Tester) -> (AsyncSecureChannel, EndpointDescription) {
+    let endpoint: EndpointDescription = (
+        &tester.endpoint() as &str,
+        SecurityPolicy::None.to_str(),
+        MessageSecurityMode::None,
+    )
+        .into();
+    let channel = tester
+        .client
+        .session_builder()
+        .connect_to_endpoint_directly(endpoint.clone())
+        .unwrap()
+        .build_channel(tester.client.certificate_store().clone())
+        .unwrap();
+    let connector = TcpConnector::new(&tester.endpoint()).unwrap();
+    let mut event_loop = channel.connect(&connector).await.unwrap();
+    tokio::spawn(async move {
+        while !matches!(event_loop.poll().await, TransportPollResult::Closed(_)) {}
+    });
+    (channel, endpoint)
+}
+
+/// Send a manual CreateSession on `channel`, returning the new session's authentication
+/// token. The session is never activated.
+async fn create_unactivated_session(
+    tester: &Tester,
+    channel: &AsyncSecureChannel,
+    endpoint: &EndpointDescription,
+    name: &str,
+) -> Result<NodeId, Error> {
+    let res = CreateSession::new_manual(
+        tester.client.certificate_store(),
+        endpoint,
+        0,
+        Duration::from_secs(5),
+        NodeId::null(),
+        channel.request_handle(),
+    )
+    .endpoint_url(tester.endpoint())
+    .session_name(name)
+    .session_timeout(60_000.0)
+    .send(channel)
+    .await?;
+    Ok(res.authentication_token)
+}
+
+/// Send a manual Read of the service level on `channel`, as the session with `auth_token`.
+async fn read_as(channel: &AsyncSecureChannel, auth_token: NodeId) -> Result<(), Error> {
+    Read::new_manual(
+        0,
+        Duration::from_secs(5),
+        auth_token,
+        channel.request_handle(),
+    )
+    .node(ReadValueId::from(<VariableId as Into<NodeId>>::into(
+        VariableId::Server_ServiceLevel,
+    )))
+    .send(channel)
+    .await
+    .map(|_| ())
+}
+
+/// Part 4, 5.7.2.1: before reaching the maximum number of sessions, the server closes the
+/// oldest session that is not activated. If every session is activated, new sessions are
+/// rejected with BadTooManySessions.
+#[tokio::test]
+async fn full_server_evicts_oldest_unactivated_session() {
+    let server = test_server().max_sessions(2);
+    let mut tester = Tester::new(server, false).await;
+    let session = tester
+        .connect_and_wait(
+            SecurityPolicy::None,
+            MessageSecurityMode::None,
+            IdentityToken::Anonymous,
+        )
+        .await
+        .unwrap();
+    let (channel, endpoint) = bare_channel(&tester).await;
+
+    // One activated session, and one pending, which fills the server.
+    let first = create_unactivated_session(&tester, &channel, &endpoint, "first")
+        .await
+        .unwrap();
+    // The server is full, so the next session evicts the pending one.
+    let second = create_unactivated_session(&tester, &channel, &endpoint, "second")
+        .await
+        .unwrap();
+
+    {
+        let mgr = tester.handle.session_manager().read();
+        assert!(mgr.find_by_token(&first).is_none());
+        assert!(mgr.find_by_token(&second).is_some());
+    }
+
+    // The evicted session is gone as far as the client is concerned.
+    let err = read_as(&channel, first).await.unwrap_err();
+    assert_eq!(err.status(), StatusCode::BadSessionIdInvalid);
+
+    // The activated session is unaffected.
+    session
+        .read(
+            &[ReadValueId::from(<VariableId as Into<NodeId>>::into(
+                VariableId::Server_ServiceLevel,
+            ))],
+            TimestampsToReturn::Both,
+            0.0,
+        )
+        .await
+        .unwrap();
+
+    // Part 4, 5.7.3.1: any request other than ActivateSession or CloseSession on a session
+    // that is not activated closes it.
+    let err = read_as(&channel, second.clone()).await.unwrap_err();
+    assert_eq!(err.status(), StatusCode::BadSessionNotActivated);
+    assert!(tester
+        .handle
+        .session_manager()
+        .read()
+        .find_by_token(&second)
+        .is_none());
+
+    // Fill the server with a second activated session. With every session activated,
+    // there is nothing to evict, so new sessions are rejected.
+    let _session2 = tester
+        .connect_and_wait(
+            SecurityPolicy::None,
+            MessageSecurityMode::None,
+            IdentityToken::Anonymous,
+        )
+        .await
+        .unwrap();
+    let err = create_unactivated_session(&tester, &channel, &endpoint, "third")
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), StatusCode::BadTooManySessions);
+}
+
+/// Try to open a secure channel with the given endpoint description, which need not be
+/// one the server offers, returning the error the server responds with.
+async fn open_channel_error(tester: &Tester, endpoint: EndpointDescription) -> Error {
+    let channel = tester
+        .client
+        .session_builder()
+        .connect_to_endpoint_directly(endpoint)
+        .unwrap()
+        .build_channel(tester.client.certificate_store().clone())
+        .unwrap();
+    let connector = TcpConnector::new(&tester.endpoint()).unwrap();
+    match channel.connect_no_retry(&connector).await {
+        Ok(_) => panic!("Secure channel should have been rejected"),
+        Err(e) => e,
+    }
+}
+
+/// Part 4, 5.6.2.3: OpenSecureChannel is rejected with Bad_SecurityPolicyRejected or
+/// Bad_SecurityModeRejected if no endpoint offers the requested policy, or mode.
+#[tokio::test]
+async fn open_secure_channel_requires_offered_security() {
+    let mut server = test_server();
+    server
+        .config_mut()
+        .endpoints
+        .retain(|k, _| k == "none" || k == "basic256sha256_sign");
+    let tester = Tester::new(server, false).await;
+
+    let endpoints = tester
+        .client
+        .get_server_endpoints_from_url(&tester.endpoint() as &str)
+        .await
+        .unwrap();
+    let sign = endpoints
+        .iter()
+        .find(|e| {
+            e.security_policy_uri.as_ref() == SecurityPolicy::Basic256Sha256.to_uri()
+                && e.security_mode == MessageSecurityMode::Sign
+        })
+        .expect("server should offer Basic256Sha256 / Sign")
+        .clone();
+
+    // The policy is offered, but not with this mode.
+    let mut wrong_mode = sign.clone();
+    wrong_mode.security_mode = MessageSecurityMode::SignAndEncrypt;
+    let err = open_channel_error(&tester, wrong_mode).await;
+    assert_eq!(err.status(), StatusCode::BadSecurityModeRejected);
+
+    // The policy is not offered at all.
+    let mut wrong_policy = sign.clone();
+    wrong_policy.security_policy_uri = SecurityPolicy::Aes128Sha256RsaOaep.to_uri().into();
+    let err = open_channel_error(&tester, wrong_policy).await;
+    assert_eq!(err.status(), StatusCode::BadSecurityPolicyRejected);
+
+    // The offered combination still works.
+    let mut tester = tester;
+    tester
+        .connect_and_wait(
+            SecurityPolicy::Basic256Sha256,
+            MessageSecurityMode::Sign,
+            IdentityToken::Anonymous,
         )
         .await
         .unwrap();

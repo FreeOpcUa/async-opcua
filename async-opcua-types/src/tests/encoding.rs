@@ -621,8 +621,9 @@ fn null_array() {
 
 #[test]
 fn deep_encoding() {
+    // Every variant, including the outermost, takes a level.
     let decoding_options = DecodingOptions {
-        decoding_depth_gauge: DepthGauge::new(2),
+        decoding_depth_gauge: DepthGauge::new(3),
         ..Default::default()
     };
 
@@ -784,4 +785,65 @@ fn test_xml_in_binary() {
     stream.set_position(0);
     let decoded = ExtensionObject::decode(&mut stream, &ctx).unwrap();
     assert_eq!(decoded.inner_as::<EUInformation>().unwrap(), &rf);
+}
+
+#[test]
+fn nested_extension_objects_are_depth_checked() {
+    // Extension object -> structure -> extension object field, with no variant in between.
+    let filter = crate::DataChangeFilter {
+        trigger: crate::DataChangeTrigger::StatusValue,
+        deadband_type: 0,
+        deadband_value: 0.0,
+    };
+    let value = ExtensionObject::from_message(crate::MonitoringParameters {
+        client_handle: 1,
+        sampling_interval: 100.0,
+        filter: ExtensionObject::from_message(filter),
+        queue_size: 1,
+        discard_oldest: true,
+    });
+
+    let ctx_for = |depth| {
+        ContextOwned::new_default(
+            NamespaceMap::new(),
+            DecodingOptions {
+                decoding_depth_gauge: DepthGauge::new(depth),
+                ..Default::default()
+            },
+        )
+    };
+    let ok = ctx_for(2);
+    let too_shallow = ctx_for(1);
+
+    let mut stream = serialize_as_stream(value.clone());
+    assert_eq!(
+        ExtensionObject::decode(&mut stream, &ok.context()).unwrap(),
+        value
+    );
+    let mut stream = serialize_as_stream(value.clone());
+    let err = ExtensionObject::decode(&mut stream, &too_shallow.context()).unwrap_err();
+    assert_eq!(err.status(), StatusCode::BadDecodingError);
+
+    #[cfg(feature = "json")]
+    {
+        let json = crate::json::to_string(&value, &ok.context()).unwrap();
+        let decoded: ExtensionObject =
+            crate::json::from_bytes(json.as_bytes(), &ok.context()).unwrap();
+        assert_eq!(decoded, value);
+        let err =
+            crate::json::from_bytes::<ExtensionObject>(json.as_bytes(), &too_shallow.context())
+                .unwrap_err();
+        assert_eq!(err.status(), StatusCode::BadDecodingError);
+    }
+
+    #[cfg(feature = "xml")]
+    {
+        let xml = crate::xml::to_string(&value, &ok.context()).unwrap();
+        let decoded: ExtensionObject =
+            crate::xml::from_bytes(xml.as_bytes(), &ok.context()).unwrap();
+        assert_eq!(decoded, value);
+        let err = crate::xml::from_bytes::<ExtensionObject>(xml.as_bytes(), &too_shallow.context())
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::BadDecodingError);
+    }
 }

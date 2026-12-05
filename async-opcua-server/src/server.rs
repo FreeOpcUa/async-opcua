@@ -19,10 +19,10 @@ use tokio::{
     task::{JoinError, JoinHandle},
 };
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info};
 
 use opcua_core::{config::Config, handle::AtomicHandle};
-use opcua_crypto::CertificateStore;
+use opcua_crypto::{CertificateStore, CertificateStoreConfig};
 
 use crate::{
     diagnostics::ServerDiagnostics,
@@ -66,7 +66,7 @@ fn log_connection_panic(id: u32, payload: Box<dyn std::any::Any + Send>) {
 /// periods of time.
 pub struct Server {
     /// Certificate store
-    certificate_store: Arc<RwLock<CertificateStore>>,
+    certificate_store: Arc<CertificateStore>,
     /// Session manager
     session_manager: Arc<RwLock<SessionManager>>,
     /// Open connections.
@@ -122,32 +122,36 @@ impl Server {
             None
         };
 
-        let (mut certificate_store, server_certificate, server_pkey) =
-            CertificateStore::new_with_x509_data(
-                &config.pki_dir,
-                false,
-                config.certificate_path.as_deref(),
-                config.private_key_path.as_deref(),
-                application_description,
+        let mut cert_config = CertificateStoreConfig::default()
+            .trust_unknown(config.certificate_validation.trust_client_certs)
+            .check_time(config.certificate_validation.check_time);
+        if let (Some(cert), Some(key)) = (&config.certificate_path, &config.private_key_path) {
+            cert_config = cert_config.certificate_path(
+                opcua_crypto::ApplicationCertificateKind::RSA,
+                cert,
+                key,
             );
-
-        if server_certificate.is_none() || server_pkey.is_none() {
-            warn!("Server is missing its application instance certificate and/or its private key. Encrypted endpoints will not function correctly.");
         }
+
+        let certificate_store = CertificateStore::new(&config.pki_dir, cert_config);
+
+        if let Err(e) = certificate_store.ensure_key_pair(
+            opcua_crypto::ApplicationCertificateKind::RSA,
+            application_description,
+            config.regenerate_unusable_keypair,
+            Some(config.application_uri.as_str()),
+        ) {
+            error!("Failed to ensure application instance certificate key pair: {e}");
+        };
 
         config.read_x509_thumbprints();
-
-        if config.certificate_validation.trust_client_certs {
-            info!("Server has chosen to auto trust client certificates. You do not want to do this in production code.");
-            certificate_store.set_trust_unknown_certs(true);
-        }
-        certificate_store.set_check_time(config.certificate_validation.check_time);
 
         let config = Arc::new(config);
 
         let service_level = Arc::new(AtomicU8::new(255));
 
         let type_tree = Arc::new(RwLock::new(DefaultTypeTree::new()));
+        let certificate_store = Arc::new(certificate_store);
 
         let info = ServerInfo {
             authenticator: builder
@@ -162,8 +166,7 @@ impl Server {
             start_time: ArcSwap::new(Arc::new(opcua_types::DateTime::now())),
             servers,
             config: config.clone(),
-            server_certificate,
-            server_pkey,
+            certificate_store: certificate_store.clone(),
             operational_limits: config.limits.operational.clone(),
             state: ArcSwap::new(Arc::new(ServerState::Shutdown)),
             send_buffer_size,
@@ -184,8 +187,6 @@ impl Server {
                 ..Default::default()
             },
         };
-
-        let certificate_store = Arc::new(RwLock::new(certificate_store));
 
         let info = Arc::new(info);
         let subscriptions = Arc::new(SubscriptionCache::new(config.limits.subscriptions));

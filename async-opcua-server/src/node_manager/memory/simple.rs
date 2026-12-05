@@ -204,6 +204,10 @@ impl InMemoryNodeManagerImpl for SimpleNodeManagerImpl {
         let cbs = trace_read_lock!(self.read_cbs);
 
         for (value, node) in values.into_iter().zip(items.iter_mut()) {
+            if value.status() == StatusCode::BadNodeIdUnknown {
+                node.set_status(StatusCode::BadNodeIdUnknown);
+                continue;
+            }
             if value.status() != StatusCode::BadAttributeIdInvalid {
                 node.set_initial_value(value);
             }

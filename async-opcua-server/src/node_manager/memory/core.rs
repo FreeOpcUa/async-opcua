@@ -160,8 +160,11 @@ impl InMemoryNodeManagerImpl for CoreNodeManagerImpl {
                 0.0,
                 node.timestamps_to_return(),
             );
-            if value.status() == StatusCode::BadUserAccessDenied {
-                node.set_status(StatusCode::BadUserAccessDenied);
+            if matches!(
+                value.status(),
+                StatusCode::BadUserAccessDenied | StatusCode::BadNodeIdUnknown
+            ) {
+                node.set_status(value.status());
                 continue;
             }
             if value.status() != StatusCode::BadAttributeIdInvalid {

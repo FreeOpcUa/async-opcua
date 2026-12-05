@@ -1450,3 +1450,31 @@ async fn check_server_data_types() {
         panic!("One or more errors: {}", errors.join("\n"));
     }
 }
+
+#[tokio::test]
+async fn read_server_status_has_a_current_time() {
+    let (_tester, _nm, session) = setup().await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    let r = session
+        .read(
+            &[read_value_id(
+                AttributeId::Value,
+                VariableId::Server_ServerStatus,
+            )],
+            TimestampsToReturn::Both,
+            0.0,
+        )
+        .await
+        .unwrap();
+    let status = r[0]
+        .value
+        .clone()
+        .unwrap()
+        .try_cast_to::<opcua::types::ServerStatusDataType>()
+        .unwrap();
+
+    assert!(status.start_time <= status.current_time);
+    let age = DateTime::now().as_chrono() - status.current_time.as_chrono();
+    assert!(age < TimeDelta::seconds(1), "current time is {age} old");
+}

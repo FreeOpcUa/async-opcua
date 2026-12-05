@@ -733,7 +733,10 @@ async fn browse_continuation_point_keeps_order() {
     let (_tester, _nm, session) = setup().await;
 
     let desc = hierarchical_desc(ObjectId::Server.into());
-    let all_at_once = session.browse(&[desc.clone()], 1000, None).await.unwrap();
+    let all_at_once = session
+        .browse(std::slice::from_ref(&desc), 1000, None)
+        .await
+        .unwrap();
     let expected = all_at_once[0].references.clone().unwrap();
 
     let mut result = session.browse(&[desc], 5, None).await.unwrap().remove(0);

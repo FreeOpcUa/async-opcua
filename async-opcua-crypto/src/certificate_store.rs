@@ -6,7 +6,7 @@
 //! for checking certificates supplied by the remote end to see if they are valid and trusted or not.
 
 use std::collections::HashMap;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
@@ -171,6 +171,28 @@ impl Default for CertificateStoreConfig {
     }
 }
 
+/// Who may access a file written by the certificate store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileAccess {
+    /// Default permissions for new files.
+    Default,
+    /// Only the owner may read or write the file. Used for private keys.
+    ///
+    /// This is enforced on Unix-like platforms. On other platforms, such as Windows, the file
+    /// inherits the permissions of the directory it is created in.
+    OwnerOnly,
+}
+
+/// Result of checking an existing application key pair.
+enum KeyPairCheck {
+    /// The pair has no problems.
+    Usable((X509, PrivateKey)),
+    /// The pair works, but has a problem that should be fixed, such as being expired.
+    Degraded((X509, PrivateKey), String),
+    /// The pair cannot be used.
+    Unusable(String),
+}
+
 /// Certificate store managing application and peer certificates.
 pub struct CertificateStore {
     /// Path to the certificate store root.
@@ -237,14 +259,22 @@ impl CertificateStore {
     }
 
     /// Read the application key pair of the given kind from disk, bypassing the cache.
+    ///
+    /// Fails if the pair is unusable, for example if the key does not belong to the
+    /// certificate.
     fn load_key_pair(
         &self,
         kind: ApplicationCertificateKind,
     ) -> Result<(X509, PrivateKey), String> {
         let (cert_path, key_path) = self.own_key_pair_paths(kind)?;
-        let cert = Self::read_cert(&cert_path)?;
-        let pkey = Self::read_pkey(&key_path)?;
-        Ok((cert, pkey))
+        match Self::check_key_pair(&cert_path, &key_path, None) {
+            KeyPairCheck::Usable(pair) | KeyPairCheck::Degraded(pair, _) => Ok(pair),
+            KeyPairCheck::Unusable(reason) => Err(format!(
+                "Application key pair for kind {kind:?} at {} and {} is unusable: {reason}",
+                cert_path.display(),
+                key_path.display()
+            )),
+        }
     }
 
     /// Reload all configured application key pairs from disk.
@@ -292,8 +322,16 @@ impl CertificateStore {
     /// Ensure the key pair exists. If `data` is provided, this will attempt to
     /// create the pair if either the certificate or key is missing.
     ///
-    /// If `overwrite` is true, this will overwrite the keypair if only one exists,
-    /// or if it is expired.
+    /// An existing pair is checked before it is used:
+    ///
+    ///  - The private key must belong to the certificate, and both must be readable.
+    ///    Otherwise the pair is unusable, and an error is returned.
+    ///  - The certificate should not be expired, and if `application_uri` is given, the
+    ///    certificate should contain it. Otherwise a warning is logged, but the pair is
+    ///    still used.
+    ///
+    /// If `overwrite` is true and `data` is given, a pair with any of these problems is
+    /// regenerated instead, as is a pair where only one of the files exists.
     ///
     /// This always reads from disk, and updates the cached key pair used by
     /// [`CertificateStore::read_own_key_pair`].
@@ -302,25 +340,53 @@ impl CertificateStore {
         kind: ApplicationCertificateKind,
         data: Option<impl Into<X509Data>>,
         overwrite: bool,
+        application_uri: Option<&str>,
     ) -> Result<(X509, PrivateKey), String> {
         let (cert_path, key_path) = self.own_key_pair_paths(kind)?;
+        let can_regenerate = overwrite && data.is_some();
 
         if cert_path.exists() && key_path.exists() {
-            let pkey = Self::read_pkey(&key_path)?;
-            let cert = Self::read_cert(&cert_path)?;
-
-            let expired = cert.not_after().is_ok_and(|c| c < Utc::now());
-
-            if !expired || !overwrite || data.is_none() {
-                if expired {
-                    warn!("Application certificate for kind {kind:?} is expired, but overwrite is false \
-                           or no certificate data was given. Not regenerating keypair.");
+            match Self::check_key_pair(&cert_path, &key_path, application_uri) {
+                KeyPairCheck::Usable(pair) => {
+                    self.set_cached_key_pair(kind, &pair);
+                    return Ok(pair);
                 }
-                let pair = (cert, pkey);
-                self.set_cached_key_pair(kind, &pair);
-                return Ok(pair);
+                KeyPairCheck::Degraded(pair, reason) => {
+                    if !can_regenerate {
+                        warn!(
+                            "Application certificate for kind {kind:?} at {}: {reason}. \
+                             Using it anyway, since overwrite is false or no certificate data was given.",
+                            cert_path.display()
+                        );
+                        self.set_cached_key_pair(kind, &pair);
+                        return Ok(pair);
+                    }
+                    warn!(
+                        "Application certificate for kind {kind:?} at {}: {reason}. Regenerating key pair.",
+                        cert_path.display()
+                    );
+                }
+                KeyPairCheck::Unusable(reason) => {
+                    if !can_regenerate {
+                        self.invalidate_cached_key_pair(kind);
+                        error!(
+                            "Application key pair for kind {kind:?} at {} and {} is unusable: {reason}",
+                            cert_path.display(),
+                            key_path.display()
+                        );
+                        return Err(format!(
+                            "Application key pair for kind {kind:?} at {} and {} is unusable: {reason}",
+                            cert_path.display(),
+                            key_path.display()
+                        ));
+                    }
+                    warn!(
+                        "Application key pair for kind {kind:?} at {} and {} is unusable: {reason}. Regenerating key pair.",
+                        cert_path.display(),
+                        key_path.display()
+                    );
+                }
             }
-            warn!("Application certificate for kind {kind:?} is expired. Regenerating keypair.");
         }
 
         // From here on, whatever is cached no longer matches what is on disk,
@@ -347,6 +413,54 @@ impl CertificateStore {
         Ok(pair)
     }
 
+    /// Check an existing application key pair on disk.
+    fn check_key_pair(
+        cert_path: &Path,
+        key_path: &Path,
+        application_uri: Option<&str>,
+    ) -> KeyPairCheck {
+        let cert = match Self::read_cert(cert_path) {
+            Ok(c) => c,
+            Err(e) => return KeyPairCheck::Unusable(e),
+        };
+        let pkey = match Self::read_pkey(key_path) {
+            Ok(k) => k,
+            Err(e) => return KeyPairCheck::Unusable(e),
+        };
+
+        match cert.public_key() {
+            Ok(public_key) if public_key.value == pkey.to_public_key().value => {}
+            Ok(_) => {
+                return KeyPairCheck::Unusable(
+                    "the private key does not belong to the certificate".to_owned(),
+                )
+            }
+            Err(e) => {
+                return KeyPairCheck::Unusable(format!(
+                    "cannot read the public key of the certificate: {e}"
+                ))
+            }
+        }
+
+        let mut problems = Vec::new();
+        if cert.not_after().is_ok_and(|c| c < Utc::now()) {
+            problems.push("the certificate is expired".to_owned());
+        }
+        if let Some(application_uri) = application_uri {
+            if cert.is_application_uri_valid(application_uri).is_err() {
+                problems.push(format!(
+                    "the certificate does not contain the configured application URI {application_uri}"
+                ));
+            }
+        }
+
+        if problems.is_empty() {
+            KeyPairCheck::Usable((cert, pkey))
+        } else {
+            KeyPairCheck::Degraded((cert, pkey), problems.join(", "))
+        }
+    }
+
     /// Create a certificate and key and store them at the given paths.
     pub fn create_certificate_and_key(
         kind: ApplicationCertificateKind,
@@ -361,7 +475,7 @@ impl CertificateStore {
         }?;
 
         let der = cert.to_der().map_err(|e| e.to_string())?;
-        Self::write_to_file(&der, cert_path, overwrite)?;
+        Self::write_to_file(&der, cert_path, overwrite, FileAccess::Default)?;
 
         use rsa::pkcs8;
 
@@ -369,7 +483,7 @@ impl CertificateStore {
         let pem = key
             .to_pem("PRIVATE KEY", pkcs8::LineEnding::CR)
             .map_err(|e| e.to_string())?;
-        Self::write_to_file(pem.as_bytes(), key_path, overwrite)?;
+        Self::write_to_file(pem.as_bytes(), key_path, overwrite, FileAccess::OwnerOnly)?;
 
         Ok((cert, pkey))
     }
@@ -647,7 +761,7 @@ impl CertificateStore {
         let target = target_folder.join(file_name);
         info!("Writing X509 certificate to {}", target.display());
 
-        Self::write_to_file(&der, &target, true)?;
+        Self::write_to_file(&der, &target, true, FileAccess::Default)?;
 
         Ok(Some(target))
     }
@@ -718,19 +832,51 @@ impl CertificateStore {
     ///
     /// A string description of any failure
     ///
-    fn write_to_file(bytes: &[u8], file_path: &Path, overwrite: bool) -> Result<usize, String> {
+    fn write_to_file(
+        bytes: &[u8],
+        file_path: &Path,
+        overwrite: bool,
+        access: FileAccess,
+    ) -> Result<(), String> {
         if !overwrite && file_path.exists() {
-            Err(format!("File {} already exists and will not be overwritten. Enable overwrite to disable this safeguard.", file_path.display()))
-        } else {
-            if let Some(parent) = file_path.parent() {
-                Self::ensure_dir(parent)?;
-            }
-            match File::create(file_path) {
-                Ok(mut file) => file
-                    .write(bytes)
-                    .map_err(|_| format!("Could not write bytes to file {}", file_path.display())),
-                Err(_) => Err(format!("Could not create file {}", file_path.display())),
-            }
+            return Err(format!("File {} already exists and will not be overwritten. Enable overwrite to disable this safeguard.", file_path.display()));
         }
+        if let Some(parent) = file_path.parent() {
+            Self::ensure_dir(parent)?;
+        }
+
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        if access == FileAccess::OwnerOnly {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Only applies if the file is created.
+            options.mode(0o600);
+        }
+        // On other platforms, such as Windows, the file inherits the permissions of
+        // the directory it is created in.
+        #[cfg(not(unix))]
+        let _ = access;
+
+        let mut file = options
+            .open(file_path)
+            .map_err(|e| format!("Could not create file {}: {e}", file_path.display()))?;
+
+        #[cfg(unix)]
+        if access == FileAccess::OwnerOnly {
+            // If an existing file was overwritten, it kept its old permissions. Restrict them
+            // before writing anything to it.
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| {
+                    format!(
+                        "Could not restrict permissions of file {}: {e}",
+                        file_path.display()
+                    )
+                })?;
+        }
+
+        file.write_all(bytes)
+            .map_err(|e| format!("Could not write bytes to file {}: {e}", file_path.display()))
     }
 }

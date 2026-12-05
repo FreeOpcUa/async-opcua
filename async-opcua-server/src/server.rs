@@ -138,7 +138,8 @@ impl Server {
         if let Err(e) = certificate_store.ensure_key_pair(
             opcua_crypto::ApplicationCertificateKind::RSA,
             application_description,
-            config.regenerate_expired_keypair,
+            config.regenerate_unusable_keypair,
+            Some(config.application_uri.as_str()),
         ) {
             error!("Failed to ensure application instance certificate key pair: {e}");
         };

@@ -378,7 +378,10 @@ impl BinaryDecodable for Variant {
                             "Unrecognized encoding mask: {element_encoding_mask}"
                         ))
                     })?;
-                return Array::new_multi(value_type_id, Vec::new(), Vec::new())
+                if encoding_mask & EncodingMask::ARRAY_DIMENSIONS_BIT != 0 {
+                    <Option<Vec<u32>>>::decode(stream, ctx)?;
+                }
+                return Array::new(value_type_id, Vec::new())
                     .map(Variant::from)
                     .map_err(Error::decoding);
             }

@@ -10,7 +10,7 @@ use crate::{
     load_method_args,
     node_manager::{
         MethodCall, MonitoredItemRef, MonitoredItemUpdateRef, NodeManagersRef, ParsedReadValueId,
-        RequestContext, ServerContext, SyncSampler,
+        RequestContext, ServerContext, SyncSampler, WriteNode,
     },
     subscriptions::CreateMonitoredItem,
     ServerCapabilities, ServerStatusWrapper,
@@ -129,6 +129,23 @@ impl InMemoryNodeManagerImpl for CoreNodeManagerImpl {
                 self.read_node_value(context, &address_space, n, max_age, timestamps_to_return)
             })
             .collect()
+    }
+
+    async fn write(
+        &self,
+        context: &RequestContext,
+        address_space: &RwLock<AddressSpace>,
+        nodes_to_write: &mut [&mut WriteNode],
+    ) -> Result<(), StatusCode> {
+        let mut address_space = address_space.write();
+        let type_tree = context.type_tree.read();
+        for write in nodes_to_write {
+            let rejection = address_space
+                .validate_node_write(context, write.value(), &*type_tree)
+                .err();
+            write.set_status(rejection.unwrap_or(StatusCode::BadNotWritable));
+        }
+        Ok(())
     }
 
     async fn call(

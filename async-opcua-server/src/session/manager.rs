@@ -13,7 +13,7 @@ use parking_lot::RwLock;
 use tokio::sync::Notify;
 use tracing::{error, info, warn};
 
-use crate::{identity_token::IdentityToken, info::ServerInfo};
+use crate::{authenticator::UserToken, identity_token::IdentityToken, info::ServerInfo};
 use opcua_types::{
     ActivateSessionRequest, ActivateSessionResponse, ByteString, CloseSessionRequest,
     CloseSessionResponse, CreateSessionRequest, CreateSessionResponse, Error, MessageSecurityMode,
@@ -149,7 +149,9 @@ impl SessionManager {
         };
 
         // Only make room once the request is known to be valid, so that an invalid
-        // request cannot be used to evict other sessions.
+        // request cannot be used to evict other sessions. Check the per-channel limit
+        // first, so that a channel over its limit doesn't evict sessions on other channels.
+        self.check_channel_session_limit(channel.secure_channel_id())?;
         self.make_room_for_session()?;
 
         let session_timeout = self
@@ -324,19 +326,67 @@ impl SessionManager {
     }
 
     /// Update the channel index after a session was activated on a new channel.
-    ///
-    /// The session's current channel is read again here, under the manager lock, since
-    /// the session may have been moved again or removed after it was activated.
-    fn move_session_channel(&mut self, session_id: &NodeId, old_channel: u32) {
+    fn move_session_channel(&mut self, session_id: &NodeId, old_channel: u32, new_channel: u32) {
         self.remove_from_channel_index(old_channel, session_id);
-        let Some(session) = self.sessions.get(session_id) else {
-            return;
-        };
-        let current_channel = trace_read_lock!(session).secure_channel_id();
         self.sessions_by_channel_id
-            .entry(current_channel)
+            .entry(new_channel)
             .or_default()
             .insert(session_id.clone());
+    }
+
+    /// Check that another session may be added to the given channel.
+    fn check_channel_session_limit(&self, channel_id: u32) -> Result<(), StatusCode> {
+        let max = self.info.config.limits.max_sessions_per_channel;
+        if max == 0 {
+            return Ok(());
+        }
+        let count = self
+            .sessions_by_channel_id
+            .get(&channel_id)
+            .map(|s| s.len())
+            .unwrap_or_default();
+        if count >= max {
+            warn!("Rejecting session on secure channel {channel_id}, it already has the maximum of {max} sessions");
+            return Err(StatusCode::BadTooManySessions);
+        }
+        Ok(())
+    }
+
+    /// Check that `session_id` may be activated as `user_token`, without exceeding the
+    /// limits on sessions per user, or anonymous sessions.
+    ///
+    /// Only activated sessions count towards these limits, since the user of a session
+    /// is not known until it is activated. The session being activated is not counted,
+    /// so reactivating a session as the same user is always allowed.
+    fn check_user_session_limit(
+        &self,
+        session_id: &NodeId,
+        user_token: &UserToken,
+    ) -> Result<(), StatusCode> {
+        let limits = &self.info.config.limits;
+        let (max, kind) = if user_token.is_anonymous() {
+            (limits.max_anonymous_sessions, "anonymous sessions")
+        } else {
+            (limits.max_sessions_per_user, "sessions for this user")
+        };
+        if max == 0 {
+            return Ok(());
+        }
+
+        let count = self
+            .sessions
+            .iter()
+            .filter(|(id, _)| *id != session_id)
+            .filter(|(_, s)| {
+                let s = trace_read_lock!(s);
+                s.is_activated() && s.user_token() == Some(user_token)
+            })
+            .count();
+        if count >= max {
+            warn!("Rejecting activation of session {session_id}, the server already has the maximum of {max} {kind}");
+            return Err(StatusCode::BadTooManySessions);
+        }
+        Ok(())
     }
 
     /// Remove and close a session, return whether it existed.
@@ -548,9 +598,19 @@ pub(crate) async fn activate_session(
         )
         .await?;
 
-    let (server_nonce, session_id, session_node_id, old_channel_id) = {
+    let (server_nonce, session_id) = {
+        // Take the manager lock for the whole commit. The session limits below need to look at
+        // other sessions, and checking and committing atomically means concurrent activations
+        // cannot both slip under a limit. The manager lock is always taken before session locks.
+        let mut mgr = trace_write_lock!(mgr_lck);
         let mut session = trace_write_lock!(session_lck);
         let old_channel_id = session.secure_channel_id();
+        let session_node_id = session.session_id().clone();
+
+        // The session may have been closed or expired while we were authenticating.
+        if !mgr.sessions.contains_key(&session_node_id) {
+            return Err(StatusCode::BadSessionIdInvalid);
+        }
 
         if !session.is_activated() && session.secure_channel_id() != secure_channel_id {
             error!("activate session, rejected secure channel id {} for inactive session does not match one used to create session, {}", secure_channel_id, session.secure_channel_id());
@@ -560,7 +620,10 @@ pub(crate) async fn activate_session(
         if session.is_activated() && session.secure_channel_id() != secure_channel_id {
             // The session is being transferred to a new channel.
             check_session_transfer(&session, channel, security_policy, security_mode)?;
+            mgr.check_channel_session_limit(secure_channel_id)?;
         }
+
+        mgr.check_user_session_limit(&session_node_id, &user_token)?;
 
         // The session nonce was snapshotted above under a read lock, then `authenticate_endpoint`
         // awaited with no lock held. If a second, concurrent ActivateSession for the same session
@@ -584,20 +647,17 @@ pub(crate) async fn activate_session(
             request.locale_ids.clone(),
             user_token.clone(),
         );
-        (
+        let result = (
             session.session_nonce().clone(),
             session.session_id_numeric(),
-            session.session_id().clone(),
-            old_channel_id,
-        )
-    };
+        );
+        drop(session);
 
-    if old_channel_id != secure_channel_id {
-        // The session was transferred to this channel, keep the channel index up to date.
-        // This must happen after releasing the session lock, since the manager lock is
-        // always taken before session locks.
-        trace_write_lock!(mgr_lck).move_session_channel(&session_node_id, old_channel_id);
-    }
+        if old_channel_id != secure_channel_id {
+            mgr.move_session_channel(&session_node_id, old_channel_id, secure_channel_id);
+        }
+        result
+    };
 
     let namespaces = handler.get_namespaces_for_user(session_lck.clone(), session_id, user_token);
     {
@@ -625,7 +685,10 @@ mod tests {
     };
     use opcua_types::{ApplicationDescription, MessageSecurityMode, NodeId, StatusCode, UAString};
 
-    use crate::{authenticator::UserToken, identity_token::IdentityToken, ServerBuilder};
+    use crate::{
+        authenticator::UserToken, config::ANONYMOUS_USER_TOKEN_ID, identity_token::IdentityToken,
+        ServerBuilder,
+    };
 
     use parking_lot::RwLock;
 
@@ -796,10 +859,15 @@ mod tests {
     }
 
     fn insert_session(mgr: &mut SessionManager, activated: bool) -> NodeId {
+        insert_session_for(mgr, 1, activated.then_some("user"))
+    }
+
+    /// Insert a session on `channel`. If `user` is set, the session is activated as that user.
+    fn insert_session_for(mgr: &mut SessionManager, channel: u32, user: Option<&str>) -> NodeId {
         let mut session = Session::create(
             &mgr.info,
             NodeId::new(0, random::byte_string(16)),
-            1,
+            channel,
             60_000,
             0,
             0,
@@ -814,23 +882,92 @@ mod tests {
             ApplicationDescription::default(),
             MessageSecurityMode::None,
         );
-        if activated {
+        if let Some(user) = user {
             session.activate(
-                1,
+                channel,
                 random::byte_string(32),
                 IdentityToken::None,
                 None,
-                UserToken("user".to_string()),
+                UserToken(user.to_string()),
             );
         }
         let id = session.session_id().clone();
         mgr.sessions
             .insert(id.clone(), Arc::new(RwLock::new(session)));
         mgr.sessions_by_channel_id
-            .entry(1)
+            .entry(channel)
             .or_default()
             .insert(id.clone());
         id
+    }
+
+    #[tokio::test]
+    async fn channel_session_limit() {
+        let (_server, handle) = ServerBuilder::new_anonymous("channel limit test")
+            .without_node_managers()
+            .max_sessions_per_channel(2)
+            .build()
+            .expect("test server should build");
+        let mut mgr = SessionManager::new(handle.info().clone(), Default::default());
+
+        assert_eq!(mgr.check_channel_session_limit(1), Ok(()));
+        insert_session_for(&mut mgr, 1, None);
+        insert_session_for(&mut mgr, 1, Some("user"));
+        assert_eq!(
+            mgr.check_channel_session_limit(1),
+            Err(StatusCode::BadTooManySessions)
+        );
+        // Other channels are unaffected.
+        assert_eq!(mgr.check_channel_session_limit(2), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn user_session_limit() {
+        let (_server, handle) = ServerBuilder::new_anonymous("user limit test")
+            .without_node_managers()
+            .max_sessions_per_user(2)
+            .build()
+            .expect("test server should build");
+        let mut mgr = SessionManager::new(handle.info().clone(), Default::default());
+        let alice = UserToken("alice".to_string());
+
+        let first = insert_session_for(&mut mgr, 1, Some("alice"));
+        // Inactive sessions and other users don't count.
+        let pending = insert_session_for(&mut mgr, 1, None);
+        insert_session_for(&mut mgr, 1, Some("bob"));
+        assert_eq!(mgr.check_user_session_limit(&pending, &alice), Ok(()));
+
+        insert_session_for(&mut mgr, 1, Some("alice"));
+        assert_eq!(
+            mgr.check_user_session_limit(&pending, &alice),
+            Err(StatusCode::BadTooManySessions)
+        );
+        // Reactivating one of alice's sessions as alice is still allowed.
+        assert_eq!(mgr.check_user_session_limit(&first, &alice), Ok(()));
+        // The per-user limit does not apply to anonymous sessions.
+        let anonymous = UserToken(ANONYMOUS_USER_TOKEN_ID.to_string());
+        assert_eq!(mgr.check_user_session_limit(&pending, &anonymous), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn anonymous_session_limit() {
+        let (_server, handle) = ServerBuilder::new_anonymous("anonymous limit test")
+            .without_node_managers()
+            .max_anonymous_sessions(1)
+            .build()
+            .expect("test server should build");
+        let mut mgr = SessionManager::new(handle.info().clone(), Default::default());
+        let anonymous = UserToken(ANONYMOUS_USER_TOKEN_ID.to_string());
+
+        insert_session_for(&mut mgr, 1, Some(ANONYMOUS_USER_TOKEN_ID));
+        let pending = insert_session_for(&mut mgr, 2, None);
+        assert_eq!(
+            mgr.check_user_session_limit(&pending, &anonymous),
+            Err(StatusCode::BadTooManySessions)
+        );
+        // Named users are not affected by the anonymous limit.
+        let alice = UserToken("alice".to_string());
+        assert_eq!(mgr.check_user_session_limit(&pending, &alice), Ok(()));
     }
 
     #[tokio::test]

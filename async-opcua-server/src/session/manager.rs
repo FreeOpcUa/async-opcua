@@ -8,7 +8,7 @@ use std::{
 };
 
 use opcua_core::{comms::secure_channel::SecureChannel, trace_read_lock, trace_write_lock};
-use opcua_crypto::{random, CertificateStore, SecurityPolicy};
+use opcua_crypto::{random, CertificateStore, SecurityPolicy, X509};
 use parking_lot::RwLock;
 use tokio::sync::Notify;
 use tracing::{error, info};
@@ -16,8 +16,8 @@ use tracing::{error, info};
 use crate::{identity_token::IdentityToken, info::ServerInfo};
 use opcua_types::{
     ActivateSessionRequest, ActivateSessionResponse, ByteString, CloseSessionRequest,
-    CloseSessionResponse, CreateSessionRequest, CreateSessionResponse, Error, NodeId,
-    ResponseHeader, SignatureData, StatusCode,
+    CloseSessionResponse, CreateSessionRequest, CreateSessionResponse, Error, MessageSecurityMode,
+    NodeId, ResponseHeader, SignatureData, StatusCode,
 };
 
 use super::{instance::Session, message_handler::MessageHandler};
@@ -137,8 +137,16 @@ impl SessionManager {
                 &cert,
                 security_policy,
                 None,
-                None,
+                Some(request.client_description.application_uri.as_ref()),
             )?;
+            // OPC UA Part 4, 5.7.2.2: If the SecurityMode is not None, the Server shall verify
+            // that this certificate is the same as the one used to create the SecureChannel.
+            if channel.security_mode() != MessageSecurityMode::None
+                && !same_certificate(Some(&cert), channel.remote_cert().as_ref())
+            {
+                error!("Create session was passed a client certificate that does not match the one used to create the secure channel");
+                return Err(StatusCode::BadSecurityChecksFailed);
+            }
             Some(cert)
         } else {
             None
@@ -379,6 +387,60 @@ pub(crate) async fn close_session(
 /// Whether `session`'s current nonce still matches `expected` -- i.e. whether it's safe to commit
 /// an activation that was authenticated against `expected` some time ago (across an `.await`
 /// where no lock was held on `session`). See `activate_session`'s own use of this.
+/// Whether two certificates are the same, comparing their DER encoding.
+/// Two missing certificates are considered the same.
+fn same_certificate(a: Option<&X509>, b: Option<&X509>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => match (a.to_der(), b.to_der()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Check that an activated session may be transferred to `channel`.
+///
+/// OPC UA Part 4, 5.7.3.1: When a session is activated on a new SecureChannel, the Server
+/// shall verify that the certificate the Client used to create the new SecureChannel is the
+/// same as the certificate used to create the original SecureChannel, and that the
+/// SecurityPolicy and SecurityMode are the same.
+fn check_session_transfer(
+    session: &Session,
+    channel: &SecureChannel,
+    security_policy: SecurityPolicy,
+    security_mode: MessageSecurityMode,
+) -> Result<(), StatusCode> {
+    if security_policy.to_uri() != session.security_policy_uri()
+        || security_mode != session.message_security_mode()
+    {
+        error!(
+            "activate session, rejected transfer of session {} to secure channel {}: security policy/mode {} / {:?} does not match the session's {} / {:?}",
+            session.session_id(),
+            channel.secure_channel_id(),
+            security_policy.to_uri(),
+            security_mode,
+            session.security_policy_uri(),
+            session.message_security_mode()
+        );
+        return Err(StatusCode::BadSecurityChecksFailed);
+    }
+
+    if security_mode != MessageSecurityMode::None
+        && !same_certificate(channel.remote_cert().as_ref(), session.client_certificate())
+    {
+        error!(
+            "activate session, rejected transfer of session {} to secure channel {}: client certificate does not match the one used to create the session",
+            session.session_id(),
+            channel.secure_channel_id()
+        );
+        return Err(StatusCode::BadSecurityChecksFailed);
+    }
+
+    Ok(())
+}
+
 fn nonce_still_current(session: &Session, expected: &ByteString) -> bool {
     session.session_nonce() == expected
 }
@@ -459,9 +521,11 @@ pub(crate) async fn activate_session(
         if !session.is_activated() && session.secure_channel_id() != secure_channel_id {
             error!("activate session, rejected secure channel id {} for inactive session does not match one used to create session, {}", secure_channel_id, session.secure_channel_id());
             return Err(StatusCode::BadSecureChannelIdInvalid);
-        } else {
-            // TODO additional secure channel validation here for client certificate and user identity
-            //  token
+        }
+
+        if session.is_activated() && session.secure_channel_id() != secure_channel_id {
+            // The session is being transferred to a new channel.
+            check_session_transfer(&session, channel, security_policy, security_mode)?;
         }
 
         // The session nonce was snapshotted above under a read lock, then `authenticate_endpoint`
@@ -518,12 +582,18 @@ pub(crate) async fn activate_session(
 
 #[cfg(test)]
 mod tests {
-    use opcua_crypto::random;
-    use opcua_types::{ApplicationDescription, MessageSecurityMode, NodeId, UAString};
+    use opcua_core::comms::secure_channel::SecureChannel;
+    use std::sync::Arc;
+
+    use opcua_crypto::{
+        random, CertificateStore, CertificateStoreConfig, SecureChannelRole, SecurityPolicy,
+        X509Data, X509,
+    };
+    use opcua_types::{ApplicationDescription, MessageSecurityMode, NodeId, StatusCode, UAString};
 
     use crate::{authenticator::UserToken, identity_token::IdentityToken, ServerBuilder};
 
-    use super::{nonce_still_current, Session};
+    use super::{check_session_transfer, nonce_still_current, same_certificate, Session};
 
     /// `nonce_still_current` is what `activate_session` re-checks under the write lock that
     /// commits an activation, guarding against a stale nonce (captured before an intervening
@@ -576,5 +646,125 @@ mod tests {
             "a rotated nonce must not still compare equal to the stale, pre-rotation snapshot"
         );
         assert!(nonce_still_current(&session, &rotated_nonce));
+    }
+
+    fn make_cert() -> X509 {
+        let data = X509Data {
+            key_size: 1024,
+            common_name: "client".to_string(),
+            organization: "org".to_string(),
+            organizational_unit: "unit".to_string(),
+            country: "EN".to_string(),
+            state: "London".to_string(),
+            alt_host_names: vec!["urn:client".to_string()].into(),
+            certificate_duration_days: 60,
+        };
+        X509::cert_and_pkey(&data).unwrap().0
+    }
+
+    fn make_channel(
+        id: u32,
+        policy: SecurityPolicy,
+        mode: MessageSecurityMode,
+        remote_cert: Option<X509>,
+    ) -> SecureChannel {
+        // The store points at a directory that doesn't exist. Nothing is written to it,
+        // and the channel just has no application certificate, which these tests don't need.
+        let store = CertificateStore::new(
+            std::path::Path::new("./nonexistent-pki"),
+            CertificateStoreConfig::default(),
+        );
+        let mut channel = SecureChannel::new(
+            Arc::new(store),
+            SecureChannelRole::Server,
+            Default::default(),
+        );
+        channel.set_secure_channel_id(id);
+        channel.set_security_policy(policy);
+        channel.set_security_mode(mode);
+        channel.set_remote_cert(remote_cert);
+        channel
+    }
+
+    #[tokio::test]
+    async fn session_transfer_requires_same_certificate_and_security() {
+        let (_server, handle) = ServerBuilder::new_anonymous("session transfer test")
+            .without_node_managers()
+            .build()
+            .expect("test server should build");
+        let info = handle.info();
+
+        let client_cert = make_cert();
+        let other_cert = make_cert();
+        let policy = SecurityPolicy::Basic256Sha256;
+        let mode = MessageSecurityMode::SignAndEncrypt;
+
+        let session = Session::create(
+            info,
+            NodeId::new(0, 1),
+            1,
+            60_000,
+            0,
+            0,
+            UAString::from("opc.tcp://localhost"),
+            policy.to_uri().to_string(),
+            IdentityToken::None,
+            Some(client_cert.clone()),
+            None,
+            None,
+            random::byte_string(32),
+            UAString::from("transfer-test"),
+            ApplicationDescription::default(),
+            mode,
+        );
+
+        // Same certificate, policy and mode: allowed.
+        let channel = make_channel(2, policy, mode, Some(client_cert.clone()));
+        assert!(check_session_transfer(&session, &channel, policy, mode).is_ok());
+
+        // Different client certificate.
+        let channel = make_channel(2, policy, mode, Some(other_cert));
+        assert_eq!(
+            check_session_transfer(&session, &channel, policy, mode),
+            Err(StatusCode::BadSecurityChecksFailed)
+        );
+
+        // No client certificate.
+        let channel = make_channel(2, policy, mode, None);
+        assert_eq!(
+            check_session_transfer(&session, &channel, policy, mode),
+            Err(StatusCode::BadSecurityChecksFailed)
+        );
+
+        // Different security mode.
+        let channel = make_channel(
+            2,
+            policy,
+            MessageSecurityMode::Sign,
+            Some(client_cert.clone()),
+        );
+        assert_eq!(
+            check_session_transfer(&session, &channel, policy, MessageSecurityMode::Sign),
+            Err(StatusCode::BadSecurityChecksFailed)
+        );
+
+        // Different security policy.
+        let other_policy = SecurityPolicy::Aes128Sha256RsaOaep;
+        let channel = make_channel(2, other_policy, mode, Some(client_cert));
+        assert_eq!(
+            check_session_transfer(&session, &channel, other_policy, mode),
+            Err(StatusCode::BadSecurityChecksFailed)
+        );
+    }
+
+    #[test]
+    fn same_certificate_compares_der() {
+        let a = make_cert();
+        let b = make_cert();
+        assert!(same_certificate(Some(&a), Some(&a.clone())));
+        assert!(!same_certificate(Some(&a), Some(&b)));
+        assert!(!same_certificate(Some(&a), None));
+        assert!(!same_certificate(None, Some(&a)));
+        assert!(same_certificate(None, None));
     }
 }

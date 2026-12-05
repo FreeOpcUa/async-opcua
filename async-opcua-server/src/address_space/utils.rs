@@ -1,7 +1,7 @@
 use crate::node_manager::{ParsedReadValueId, ParsedWriteValue, RequestContext, ServerContext};
 use opcua_nodes::TypeTree;
 use opcua_types::{
-    AttributeId, DataEncoding, DataTypeId, DataValue, DateTime, NumericRange, StatusCode,
+    AttributeId, DataEncoding, DataTypeId, DataValue, DateTime, NodeId, NumericRange, StatusCode,
     TimestampsToReturn, Variant, WriteMask,
 };
 use tracing::debug;
@@ -120,43 +120,36 @@ pub fn validate_value_to_write(
     let value_rank = variable.value_rank();
     let node_data_type = variable.data_type();
 
-    if matches!(value, Variant::Empty) {
+    if matches!(value, Variant::Empty) || type_tree.get(&node_data_type).is_none() {
         return Ok(());
     }
 
-    if let Some(value_data_type) = value.data_type() {
-        let Some(data_type) = value_data_type.try_resolve(type_tree.namespaces()) else {
-            return Err(StatusCode::BadTypeMismatch);
-        };
-        // Value is scalar, check if the data type matches
-        let data_type_matches = type_tree.is_subtype_of(&data_type, &node_data_type);
-
-        if !data_type_matches {
-            if value.is_array() {
-                return Err(StatusCode::BadTypeMismatch);
-            }
-            // Check if the value to write is a byte string and the receiving node type a byte array.
-            // This code is a mess just for some weird edge case in the spec that a write from
-            // a byte string to a byte array should succeed
-            match value {
-                Variant::ByteString(_) => {
-                    if node_data_type == DataTypeId::Byte {
-                        match value_rank {
-                            -2 | -3 | 1 => Ok(()),
-                            _ => Err(StatusCode::BadTypeMismatch),
-                        }
-                    } else {
-                        Err(StatusCode::BadTypeMismatch)
-                    }
-                }
-                _ => Ok(()),
-            }
-        } else {
-            Ok(())
-        }
+    let Some(value_data_type) = value.data_type() else {
+        return Err(StatusCode::BadTypeMismatch);
+    };
+    let Some(data_type) = value_data_type.try_resolve(type_tree.namespaces()) else {
+        return Err(StatusCode::BadTypeMismatch);
+    };
+    if type_tree.is_subtype_of(&data_type, &node_data_type)
+        || is_encoded_as(type_tree, &node_data_type, &data_type)
+    {
+        return Ok(());
+    }
+    // A byte string may be written to a byte array.
+    let is_byte_array = node_data_type == DataTypeId::Byte && matches!(value_rank, -2 | -3 | 1);
+    if matches!(value, Variant::ByteString(_)) && is_byte_array {
+        Ok(())
     } else {
         Err(StatusCode::BadTypeMismatch)
     }
+}
+
+/// Whether values of `data_type` are sent as the built-in type `value_type`: the data type
+/// derives from it, like Duration from Double, or is an enumeration, sent as Int32.
+fn is_encoded_as(type_tree: &dyn TypeTree, data_type: &NodeId, value_type: &NodeId) -> bool {
+    type_tree.is_subtype_of(data_type, value_type)
+        || (*value_type == DataTypeId::Int32
+            && type_tree.is_subtype_of(data_type, &DataTypeId::Enumeration.into()))
 }
 
 /// Validate that the user given by `context` can write to the attribute given

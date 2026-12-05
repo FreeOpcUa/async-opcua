@@ -12,7 +12,7 @@ use opcua::{
         Variant, WriteMask, WriteValue,
     },
 };
-use opcua_types::NumericRange;
+use opcua_types::{Array, NumericRange, VariantScalarTypeId};
 // Write is not implemented in the core library itself, only in the test node manager,
 // we still test here to test write functionality in the address space.
 use super::utils::{array_value, read_value_id, setup};

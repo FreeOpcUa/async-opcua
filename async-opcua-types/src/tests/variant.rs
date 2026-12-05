@@ -1649,3 +1649,10 @@ fn variant_bytestring_to_bytearray() {
 }
 
 // TODO arrays
+
+#[test]
+fn data_type_of_an_empty_array_is_its_element_type() {
+    let empty = crate::Array::new(VariantScalarTypeId::Double, Vec::<Variant>::new()).unwrap();
+    let v = Variant::from(empty);
+    assert_eq!(v.data_type().unwrap().node_id, DataTypeId::Double);
+}

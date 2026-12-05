@@ -1376,12 +1376,10 @@ impl Variant {
             Variant::DataValue(_) => Some(DataTypeId::DataValue.into()),
             Variant::DiagnosticInfo(_) => Some(DataTypeId::DiagnosticInfo.into()),
             Variant::ExtensionObject(extension_object) => extension_object.data_type(),
-            Variant::Array(array) => {
-                if array.values.is_empty() {
-                    return None;
-                }
-                array.values[0].data_type()
-            }
+            Variant::Array(array) => match array.values.first() {
+                Some(value) => value.data_type(),
+                None => Some(NodeId::new(0, array.value_type as u32).into()),
+            },
             Variant::Empty => None,
         }
     }

@@ -282,6 +282,25 @@ impl SessionManager {
         }
     }
 
+    /// Close a session after it received a request other than ActivateSession or
+    /// CloseSession before it was activated.
+    ///
+    /// OPC UA Part 4, 5.7.3.1: Failure to call ActivateSession before any other request
+    /// shall cause the Server to close the Session.
+    ///
+    /// The session is checked again under the manager lock, and is only closed if it is
+    /// still not activated.
+    pub(crate) fn close_unactivated_session(&mut self, session_id: &NodeId) {
+        let still_inactive = self
+            .sessions
+            .get(session_id)
+            .is_some_and(|s| !trace_read_lock!(s).is_activated());
+        if still_inactive {
+            warn!("Closing session {session_id}, which received a request before it was activated");
+            self.remove_session(session_id);
+        }
+    }
+
     /// Ensure there is room for a new session.
     ///
     /// OPC UA Part 4, 5.7.2.1: To protect against misbehaving Clients and denial of service
@@ -899,6 +918,24 @@ mod tests {
             .or_default()
             .insert(id.clone());
         id
+    }
+
+    #[tokio::test]
+    async fn close_unactivated_session_only_closes_inactive() {
+        let (_server, handle) = ServerBuilder::new_anonymous("close unactivated test")
+            .without_node_managers()
+            .build()
+            .expect("test server should build");
+        let mut mgr = SessionManager::new(handle.info().clone(), Default::default());
+
+        let inactive = insert_session_for(&mut mgr, 1, None);
+        let active = insert_session_for(&mut mgr, 1, Some("user"));
+
+        mgr.close_unactivated_session(&inactive);
+        mgr.close_unactivated_session(&active);
+        assert!(!mgr.sessions.contains_key(&inactive));
+        assert!(mgr.sessions.contains_key(&active));
+        assert!(!mgr.sessions_by_channel_id[&1].contains(&inactive));
     }
 
     #[tokio::test]

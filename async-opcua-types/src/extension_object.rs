@@ -293,6 +293,8 @@ mod json {
             stream: &mut JsonStreamReader<&mut dyn std::io::Read>,
             ctx: &Context<'_>,
         ) -> super::EncodingResult<Self> {
+            // Extension object is depth checked to prevent deep recursion
+            let _depth_lock = ctx.options().depth_lock()?;
             if stream.peek()? == ValueType::Null {
                 stream.next_null()?;
                 return Ok(Self::null());
@@ -435,6 +437,8 @@ mod xml {
             read: &mut XmlStreamReader<&mut dyn Read>,
             ctx: &Context<'_>,
         ) -> Result<Self, Error> {
+            // Extension object is depth checked to prevent deep recursion
+            let _depth_lock = ctx.options().depth_lock()?;
             let mut type_id = None;
             let mut body = None;
             read.iter_children(

@@ -156,6 +156,7 @@ pub struct DiagnosticInfo {
     /// A status code provided by an underlying system.
     pub inner_status_code: Option<StatusCode>,
     /// Diagnostic info associated with the inner status code.
+    #[cfg_attr(any(feature = "xml", feature = "json"), opcua(recursive))]
     pub inner_diagnostic_info: Option<Box<DiagnosticInfo>>,
 }
 
@@ -258,6 +259,7 @@ impl BinaryDecodable for DiagnosticInfo {
             diagnostic_info.inner_status_code = Some(StatusCode::decode(stream, ctx)?);
         }
         if encoding_mask.contains(DiagnosticInfoMask::HAS_INNER_DIAGNOSTIC_INFO) {
+            let _l = ctx.options().depth_lock()?;
             // Read inner diagnostic info
             diagnostic_info.inner_diagnostic_info =
                 Some(Box::new(DiagnosticInfo::decode(stream, ctx)?));

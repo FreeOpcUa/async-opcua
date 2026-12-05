@@ -286,6 +286,9 @@ impl XmlDecodable for Variant {
         stream: &mut XmlStreamReader<&mut dyn std::io::Read>,
         context: &Context<'_>,
     ) -> Result<Self, Error> {
+        // Always aquire a depth lock here, as variants are often involved
+        // in recursive cycles.
+        let _depth_lock = context.options().depth_lock()?;
         stream
             .get_first_child(
                 |key, stream, ctx| Self::xml_decode_variant_value(stream, ctx, &key),

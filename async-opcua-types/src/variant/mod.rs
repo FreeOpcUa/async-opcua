@@ -353,6 +353,9 @@ impl BinaryEncodable for Variant {
 
 impl BinaryDecodable for Variant {
     fn decode<S: Read + ?Sized>(stream: &mut S, ctx: &crate::Context<'_>) -> EncodingResult<Self> {
+        // Always aquire a depth lock here, as variants are often involved
+        // in recursive cycles.
+        let _depth_lock = ctx.options().depth_lock()?;
         let encoding_mask = u8::decode(stream, ctx)?;
         let element_encoding_mask = encoding_mask & !EncodingMask::ARRAY_MASK;
 
@@ -624,8 +627,6 @@ impl Variant {
             // Extension object internally does depth checking to prevent deep recursion
             Self::from(ExtensionObject::decode(stream, ctx)?)
         } else if Self::test_encoding_flag(encoding_mask, EncodingMask::VARIANT) {
-            // Nested variant is depth checked to prevent deep recursion
-            let _depth_lock = ctx.options().depth_lock()?;
             Variant::Variant(Box::new(Variant::decode(stream, ctx)?))
         } else if Self::test_encoding_flag(encoding_mask, EncodingMask::DATA_VALUE) {
             Self::from(DataValue::decode(stream, ctx)?)

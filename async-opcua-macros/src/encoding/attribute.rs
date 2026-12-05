@@ -8,6 +8,7 @@ pub(crate) struct EncodingFieldAttribute {
     pub ignore: bool,
     pub no_default: bool,
     pub optional: bool,
+    pub recursive: bool,
 }
 
 impl Parse for EncodingFieldAttribute {
@@ -31,6 +32,9 @@ impl Parse for EncodingFieldAttribute {
                 "optional" => {
                     slf.optional = true;
                 }
+                "recursive" => {
+                    slf.recursive = true;
+                }
                 _ => return Err(syn::Error::new_spanned(ident, "Unknown attribute value")),
             }
             if !input.peek(Token![,]) {
@@ -48,6 +52,7 @@ impl ItemAttr for EncodingFieldAttribute {
         self.ignore |= other.ignore;
         self.no_default |= other.no_default;
         self.optional |= other.optional;
+        self.recursive |= other.recursive;
     }
 }
 
@@ -92,7 +97,6 @@ impl Parse for EncodingVariantAttribute {
 
 #[derive(Debug, Default)]
 pub(crate) struct EncodingItemAttribute {
-    #[allow(unused)]
     pub(crate) rename: Option<String>,
 }
 

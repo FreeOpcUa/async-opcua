@@ -532,6 +532,25 @@ impl ServerBuilder {
         self
     }
 
+    /// Maximum number of sessions created on, or transferred to, a single secure channel.
+    /// `0` means no limit.
+    pub fn max_sessions_per_channel(mut self, max_sessions_per_channel: usize) -> Self {
+        self.config.limits.max_sessions_per_channel = max_sessions_per_channel;
+        self
+    }
+
+    /// Maximum number of activated sessions per non-anonymous user. `0` means no limit.
+    pub fn max_sessions_per_user(mut self, max_sessions_per_user: usize) -> Self {
+        self.config.limits.max_sessions_per_user = max_sessions_per_user;
+        self
+    }
+
+    /// Maximum number of activated anonymous sessions in total. `0` means no limit.
+    pub fn max_anonymous_sessions(mut self, max_anonymous_sessions: usize) -> Self {
+        self.config.limits.max_anonymous_sessions = max_anonymous_sessions;
+        self
+    }
+
     /// Maximum time in milliseconds a session can be inactive before it is timed out and removed.
     /// The client can request a lower value than this.
     pub fn max_session_timeout_ms(mut self, max_session_timeout_ms: u64) -> Self {

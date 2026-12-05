@@ -720,7 +720,7 @@ impl<TImpl: InMemoryNodeManagerImpl> NodeManager for InMemoryNodeManager<TImpl> 
                     if node.remaining() == 0 {
                         break;
                     }
-                    let Some(ref_desc) = point.nodes.pop_back() else {
+                    let Some(ref_desc) = point.nodes.pop_front() else {
                         break;
                     };
                     // Node is already filtered.

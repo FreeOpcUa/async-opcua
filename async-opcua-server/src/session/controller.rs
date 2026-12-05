@@ -20,8 +20,8 @@ use opcua_core::{
 use opcua_crypto::{CertificateStore, SecureChannelRole, SecurityPolicy};
 use opcua_types::{
     ChannelSecurityToken, DateTime, FindServersResponse, GetEndpointsResponse, MessageSecurityMode,
-    OpenSecureChannelRequest, OpenSecureChannelResponse, ResponseHeader, SecurityTokenRequestType,
-    ServiceFault, StatusCode,
+    NodeId, OpenSecureChannelRequest, OpenSecureChannelResponse, ResponseHeader,
+    SecurityTokenRequestType, ServiceFault, StatusCode,
 };
 use tokio_util::sync::CancellationToken;
 use tracing_futures::Instrument;
@@ -70,6 +70,9 @@ pub(crate) enum ControllerCommand {
 }
 
 type PendingMessageResponse = dyn Future<Output = Result<Response, String>> + Send + Sync + 'static;
+
+/// A request validated against its session: the numeric session ID, the session, and the user.
+type ValidatedRequest = (u32, Arc<RwLock<Session>>, UserToken);
 
 /// Master type managing a single connection.
 pub(crate) struct SessionController {
@@ -481,7 +484,13 @@ impl SessionController {
                 let (session_id, session, user_token) =
                     match Self::validate_request(&message, session, &self.channel) {
                         Ok(s) => s,
-                        Err(e) => {
+                        Err((e, close_session)) => {
+                            if let Some(session_id) = close_session {
+                                // Release the read lock before taking the write lock.
+                                drop(mgr);
+                                trace_write_lock!(self.session_manager)
+                                    .close_unactivated_session(&session_id);
+                            }
                             self.info.diagnostics.inc_rejected_requests();
                             self.info.diagnostics.inc_security_rejected_requests();
                             match self
@@ -611,27 +620,47 @@ impl SessionController {
         }
     }
 
+    /// Validate that a request may be made on its session.
+    ///
+    /// On failure, returns the response to send, and, if the session should be closed
+    /// because it received a request before it was activated, the ID of that session.
     fn validate_request(
         message: &RequestMessage,
         session: Option<Arc<RwLock<Session>>>,
         channel: &SecureChannel,
-    ) -> Result<(u32, Arc<RwLock<Session>>, UserToken), ResponseMessage> {
+    ) -> Result<ValidatedRequest, (ResponseMessage, Option<NodeId>)> {
         let header = message.request_header();
 
         let Some(session) = session else {
-            return Err(ServiceFault::new(header, StatusCode::BadSessionIdInvalid).into());
+            return Err((
+                ServiceFault::new(header, StatusCode::BadSessionIdInvalid).into(),
+                None,
+            ));
         };
 
-        let session_lock = trace_read_lock!(session);
-        let id = session_lock.session_id_numeric();
+        let (id, user_token) = {
+            let session_lock = trace_read_lock!(session);
+            let id = session_lock.session_id_numeric();
 
-        let user_token = (move || {
-            let token = session_lock.validate_activated()?;
-            session_lock.validate_secure_channel_id(channel.secure_channel_id())?;
-            session_lock.validate_timed_out()?;
-            Ok(token.clone())
-        })()
-        .map_err(|e| ServiceFault::new(header, e))?;
+            let user_token = (|| {
+                let token = session_lock.validate_activated()?;
+                session_lock.validate_secure_channel_id(channel.secure_channel_id())?;
+                session_lock.validate_timed_out()?;
+                Ok(token.clone())
+            })()
+            .map_err(|e| {
+                // OPC UA Part 4, 5.7.3.1: a request other than ActivateSession or CloseSession
+                // before the session is activated shall cause the server to close the session.
+                // Only do this for requests on the channel the session was created on, so that
+                // a request on some other channel cannot close a pending session.
+                let close = (e == StatusCode::BadSessionNotActivated
+                    && session_lock.secure_channel_id() == channel.secure_channel_id())
+                .then(|| session_lock.session_id().clone());
+                (ServiceFault::new(header, e).into(), close)
+            })?;
+            (id, user_token)
+        };
+
         Ok((id, session, user_token))
     }
 

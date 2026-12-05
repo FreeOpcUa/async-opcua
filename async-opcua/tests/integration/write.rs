@@ -538,6 +538,57 @@ async fn write_invalid() {
 }
 
 #[tokio::test]
+async fn write_value_of_wrong_data_type() {
+    let (tester, nm, session) = setup().await;
+
+    let add_variable = |data_type: DataTypeId, value: Variant| {
+        let id = nm.inner().next_node_id();
+        nm.inner().add_node(
+            nm.address_space(),
+            tester.handle.type_tree(),
+            VariableBuilder::new(&id, "TestVar", "TestVar")
+                .data_type(data_type)
+                .value(value)
+                .writable()
+                .build()
+                .into(),
+            &ObjectId::ObjectsFolder.into(),
+            &ReferenceTypeId::Organizes.into(),
+            Some(&VariableTypeId::BaseDataVariableType.into()),
+            Vec::new(),
+        );
+        id
+    };
+    let double = add_variable(DataTypeId::Double, 1.5.into());
+    let duration = add_variable(DataTypeId::Duration, 1.5.into());
+    let enumeration = add_variable(DataTypeId::ServerState, 0i32.into());
+    let number = add_variable(DataTypeId::Number, 1.5.into());
+
+    let r = session
+        .write(&[
+            write_value(AttributeId::Value, "not a double", &double),
+            write_value(AttributeId::Value, 2.5, &double),
+            write_value(AttributeId::Value, 2.5, &duration),
+            write_value(AttributeId::Value, "not a duration", &duration),
+            write_value(AttributeId::Value, 1i32, &enumeration),
+            write_value(AttributeId::Value, 1.0, &enumeration),
+            write_value(AttributeId::Value, 7u16, &number),
+            write_value(AttributeId::Value, "not a number", &number),
+        ])
+        .await
+        .unwrap();
+
+    assert_eq!(r[0], StatusCode::BadTypeMismatch);
+    assert_eq!(r[1], StatusCode::Good);
+    assert_eq!(r[2], StatusCode::Good);
+    assert_eq!(r[3], StatusCode::BadTypeMismatch);
+    assert_eq!(r[4], StatusCode::Good);
+    assert_eq!(r[5], StatusCode::BadTypeMismatch);
+    assert_eq!(r[6], StatusCode::Good);
+    assert_eq!(r[7], StatusCode::BadTypeMismatch);
+}
+
+#[tokio::test]
 async fn write_limits() {
     let (tester, _nm, session) = setup().await;
 
@@ -876,4 +927,86 @@ async fn history_update_fail() {
         .unwrap();
 
     assert_eq!(r[0].status_code, StatusCode::BadNodeIdUnknown);
+}
+
+#[tokio::test]
+async fn write_empty_array() {
+    let (tester, nm, session) = setup().await;
+
+    let id = nm.inner().next_node_id();
+    nm.inner().add_node(
+        nm.address_space(),
+        tester.handle.type_tree(),
+        VariableBuilder::new(&id, "TestVar", "TestVar")
+            .value(vec![1.5, 2.5])
+            .data_type(DataTypeId::Double)
+            .value_rank(1)
+            .writable()
+            .build()
+            .into(),
+        &ObjectId::ObjectsFolder.into(),
+        &ReferenceTypeId::Organizes.into(),
+        Some(&VariableTypeId::BaseDataVariableType.into()),
+        Vec::new(),
+    );
+    let empty = |element_type| Array::new(element_type, Vec::<Variant>::new()).unwrap();
+
+    let r = session
+        .write(&[
+            write_value(AttributeId::Value, empty(VariantScalarTypeId::String), &id),
+            write_value(AttributeId::Value, empty(VariantScalarTypeId::Double), &id),
+        ])
+        .await
+        .unwrap();
+
+    assert_eq!(r[0], StatusCode::BadTypeMismatch);
+    assert_eq!(r[1], StatusCode::Good);
+}
+
+#[tokio::test]
+async fn write_core_namespace_variable() {
+    let (_tester, _nm, session) = setup().await;
+
+    let r = session
+        .write(&[
+            write_value(
+                AttributeId::Value,
+                0i32,
+                opcua::types::VariableId::Server_ServerStatus_State,
+            ),
+            write_value(AttributeId::Value, 0i32, NodeId::new(0, "DoesNotExist")),
+        ])
+        .await
+        .unwrap();
+
+    assert_eq!(r[0], StatusCode::BadNotWritable);
+    assert_eq!(r[1], StatusCode::BadNodeIdUnknown);
+}
+
+#[tokio::test]
+async fn write_value_to_variable_of_unknown_data_type() {
+    let (tester, nm, session) = setup().await;
+
+    let id = nm.inner().next_node_id();
+    nm.inner().add_node(
+        nm.address_space(),
+        tester.handle.type_tree(),
+        VariableBuilder::new(&id, "TestVar", "TestVar")
+            .data_type(NodeId::new(2, "NotInTheTypeTree"))
+            .value(1.5)
+            .writable()
+            .build()
+            .into(),
+        &ObjectId::ObjectsFolder.into(),
+        &ReferenceTypeId::Organizes.into(),
+        Some(&VariableTypeId::BaseDataVariableType.into()),
+        Vec::new(),
+    );
+
+    let r = session
+        .write(&[write_value(AttributeId::Value, 2.5, &id)])
+        .await
+        .unwrap();
+
+    assert_eq!(r[0], StatusCode::Good);
 }

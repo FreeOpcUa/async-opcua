@@ -164,7 +164,13 @@ impl<T: Connector> SessionStarter<T> {
             self.node_managers,
             self.subscriptions,
         );
-        controller.run(command).await
+        let controller = controller.run(command).await;
+        // The connection is closed, clean up any sessions that were never activated.
+        let channel_id = controller.channel.secure_channel_id();
+        {
+            let mut mgr = trace_write_lock!(controller.session_manager);
+            mgr.clean_inactive_for_channel(channel_id);
+        }
     }
 }
 
@@ -197,7 +203,7 @@ impl SessionController {
         }
     }
 
-    async fn run(mut self, mut command: tokio::sync::mpsc::Receiver<ControllerCommand>) {
+    async fn run(mut self, mut command: tokio::sync::mpsc::Receiver<ControllerCommand>) -> Self {
         loop {
             let resp_fut = if self.pending_messages.is_empty() {
                 Either::Left(futures::future::pending::<Option<Result<Response, String>>>())
@@ -264,6 +270,8 @@ impl SessionController {
                 }
             }
         }
+
+        self
     }
 
     fn response_metrics(&self, msg: &Response) {

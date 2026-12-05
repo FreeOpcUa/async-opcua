@@ -122,28 +122,42 @@ pub(super) fn generate_xml_decode_impl(strct: EncodingStruct) -> syn::Result<Tok
         items.extend(quote! {
             let mut #ident = None;
         });
-        if is_header {
+        let mut body = if is_header {
             let ty = Ident::new(&name, Span::call_site());
-            items_match.extend(quote! {
-                #name => {
-                    let __header: opcua::types::#ty = opcua::types::xml::XmlDecodable::decode(stream, ctx)?;
-                    __request_handle = Some(__header.request_handle);
+            quote! {
+                {
+                    let __v: opcua::types::#ty = opcua::types::xml::XmlDecodable::decode(stream, ctx)?;
+                    __request_handle = Some(__v.request_handle);
+                    Some(__v)
                 }
-            });
+            }
         } else if has_header {
-            items_match.extend(quote! {
-                #name => {
-                    #ident = Some(opcua::types::xml::XmlDecodable::decode(stream, ctx)
-                        .map_err(|e| e.maybe_with_request_handle(__request_handle))?);
+            quote! {
+                {
+                    Some(opcua::types::xml::XmlDecodable::decode(stream, ctx)
+                        .map_err(|e| e.maybe_with_request_handle(__request_handle))?)
                 }
-            });
+            }
         } else {
-            items_match.extend(quote! {
-                #name => {
-                    #ident = Some(opcua::types::xml::XmlDecodable::decode(stream, ctx)?);
+            quote! {
+                {
+                    Some(opcua::types::xml::XmlDecodable::decode(stream, ctx)?)
                 }
-            });
+            }
+        };
+
+        if field.attr.recursive {
+            body = quote! {
+                {
+                    let __l = ctx.options().depth_lock()?;
+                    #body
+                }
+            };
         }
+
+        items_match.extend(quote! {
+            #name => #ident = #body,
+        });
 
         if field.attr.no_default {
             let err = format!("Missing required field {name}");

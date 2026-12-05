@@ -121,7 +121,7 @@ pub(super) fn generate_binary_decode_impl(strct: EncodingStruct) -> syn::Result<
 
         let ident = field.ident;
         let ident_string = ident.to_string();
-        let inner = if ident_string == "request_header" {
+        let mut inner = if ident_string == "request_header" {
             decode_impl.extend(quote! {
                 let request_header: opcua::types::RequestHeader = opcua::types::BinaryDecodable::decode(stream, ctx)?;
                 let __request_handle = request_header.request_handle;
@@ -151,6 +151,15 @@ pub(super) fn generate_binary_decode_impl(strct: EncodingStruct) -> syn::Result<
                 opcua::types::BinaryDecodable::decode(stream, ctx)?
             }
         };
+
+        if field.attr.recursive {
+            inner = quote! {
+                {
+                    let _l = ctx.options().depth_lock()?;
+                    #inner
+                }
+            }
+        }
 
         if field.attr.optional {
             decode_build.extend(quote! {

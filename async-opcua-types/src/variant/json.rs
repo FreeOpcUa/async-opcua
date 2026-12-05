@@ -112,6 +112,9 @@ impl JsonDecodable for Variant {
         stream: &mut JsonStreamReader<&mut dyn std::io::Read>,
         ctx: &Context<'_>,
     ) -> EncodingResult<Self> {
+        // Always aquire a depth lock here, as variants are often involved
+        // in recursive cycles.
+        let _depth_lock = ctx.options().depth_lock()?;
         if stream.peek()? == ValueType::Null {
             stream.next_null()?;
             return Ok(Self::Empty);

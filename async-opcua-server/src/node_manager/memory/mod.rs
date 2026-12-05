@@ -714,9 +714,8 @@ impl<TImpl: InMemoryNodeManagerImpl> NodeManager for InMemoryNodeManager<TImpl> 
                 continue;
             }
 
-            node.set_status(StatusCode::Good);
-
             if let Some(mut point) = node.take_continuation_point::<BrowseContinuationPoint>() {
+                node.set_status(StatusCode::Good);
                 loop {
                     if node.remaining() == 0 {
                         break;
@@ -731,6 +730,9 @@ impl<TImpl: InMemoryNodeManagerImpl> NodeManager for InMemoryNodeManager<TImpl> 
                     node.set_next_continuation_point(point);
                 }
             } else {
+                if address_space.node_exists(node.node_id()) {
+                    node.set_status(StatusCode::Good);
+                }
                 Self::browse_node(&address_space, &type_tree, node, &self.namespaces);
             }
         }

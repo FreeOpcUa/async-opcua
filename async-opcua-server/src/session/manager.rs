@@ -11,7 +11,7 @@ use opcua_core::{comms::secure_channel::SecureChannel, trace_read_lock, trace_wr
 use opcua_crypto::{random, CertificateStore, SecurityPolicy, X509};
 use parking_lot::RwLock;
 use tokio::sync::Notify;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::{identity_token::IdentityToken, info::ServerInfo};
 use opcua_types::{
@@ -87,10 +87,6 @@ impl SessionManager {
         certificate_store: &CertificateStore,
         request: &CreateSessionRequest,
     ) -> Result<CreateSessionResponse, StatusCode> {
-        if self.sessions.len() >= self.info.config.limits.max_sessions {
-            return Err(StatusCode::BadTooManySessions);
-        }
-
         // TODO: Auditing and diagnostics.
         let endpoints = self
             .info
@@ -151,6 +147,10 @@ impl SessionManager {
         } else {
             None
         };
+
+        // Only make room once the request is known to be valid, so that an invalid
+        // request cannot be used to evict other sessions.
+        self.make_room_for_session()?;
 
         let session_timeout = self
             .info
@@ -278,6 +278,40 @@ impl SessionManager {
             self.info.diagnostics.inc_session_timeout_count();
             info!("Session {id} has expired, removing it from the session map. Subscriptions will remain until they individually expire");
         }
+    }
+
+    /// Ensure there is room for a new session.
+    ///
+    /// OPC UA Part 4, 5.7.2.1: To protect against misbehaving Clients and denial of service
+    /// attacks, the Server shall close the oldest Session that is not activated before
+    /// reaching the maximum number of supported Sessions.
+    ///
+    /// If the server is full and every session is activated, this fails with
+    /// `BadTooManySessions`.
+    fn make_room_for_session(&mut self) -> Result<(), StatusCode> {
+        let max_sessions = self.info.config.limits.max_sessions;
+        while self.sessions.len() >= max_sessions {
+            let oldest_inactive = self
+                .sessions
+                .iter()
+                .filter_map(|(id, s)| {
+                    let s = trace_read_lock!(s);
+                    (!s.is_activated()).then(|| (s.created_at(), id.clone()))
+                })
+                .min_by_key(|(created_at, _)| *created_at)
+                .map(|(_, id)| id);
+
+            let Some(id) = oldest_inactive else {
+                warn!(
+                    "Rejecting new session, the server has reached its maximum of {max_sessions} sessions, and all of them are activated"
+                );
+                return Err(StatusCode::BadTooManySessions);
+            };
+
+            warn!("Server has reached its maximum of {max_sessions} sessions, closing the oldest session that was never activated, {id}");
+            self.remove_session(&id);
+        }
+        Ok(())
     }
 
     fn remove_from_channel_index(&mut self, channel_id: u32, session_id: &NodeId) {
@@ -593,7 +627,11 @@ mod tests {
 
     use crate::{authenticator::UserToken, identity_token::IdentityToken, ServerBuilder};
 
-    use super::{check_session_transfer, nonce_still_current, same_certificate, Session};
+    use parking_lot::RwLock;
+
+    use super::{
+        check_session_transfer, nonce_still_current, same_certificate, Session, SessionManager,
+    };
 
     /// `nonce_still_current` is what `activate_session` re-checks under the write lock that
     /// commits an activation, guarding against a stale nonce (captured before an intervening
@@ -755,6 +793,82 @@ mod tests {
             check_session_transfer(&session, &channel, other_policy, mode),
             Err(StatusCode::BadSecurityChecksFailed)
         );
+    }
+
+    fn insert_session(mgr: &mut SessionManager, activated: bool) -> NodeId {
+        let mut session = Session::create(
+            &mgr.info,
+            NodeId::new(0, random::byte_string(16)),
+            1,
+            60_000,
+            0,
+            0,
+            UAString::from("opc.tcp://localhost"),
+            SecurityPolicy::None.to_uri().to_string(),
+            IdentityToken::None,
+            None,
+            None,
+            None,
+            random::byte_string(32),
+            UAString::from("eviction-test"),
+            ApplicationDescription::default(),
+            MessageSecurityMode::None,
+        );
+        if activated {
+            session.activate(
+                1,
+                random::byte_string(32),
+                IdentityToken::None,
+                None,
+                UserToken("user".to_string()),
+            );
+        }
+        let id = session.session_id().clone();
+        mgr.sessions
+            .insert(id.clone(), Arc::new(RwLock::new(session)));
+        mgr.sessions_by_channel_id
+            .entry(1)
+            .or_default()
+            .insert(id.clone());
+        id
+    }
+
+    #[tokio::test]
+    async fn make_room_evicts_oldest_inactive_session() {
+        let (_server, handle) = ServerBuilder::new_anonymous("eviction test")
+            .without_node_managers()
+            .max_sessions(3)
+            .build()
+            .expect("test server should build");
+        let mut mgr = SessionManager::new(handle.info().clone(), Default::default());
+
+        let active = insert_session(&mut mgr, true);
+        let oldest_inactive = insert_session(&mut mgr, false);
+        // Make sure the creation times differ.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let newer_inactive = insert_session(&mut mgr, false);
+
+        // Full, so the oldest inactive session is evicted.
+        assert_eq!(mgr.make_room_for_session(), Ok(()));
+        assert_eq!(mgr.sessions.len(), 2);
+        assert!(mgr.sessions.contains_key(&active));
+        assert!(!mgr.sessions.contains_key(&oldest_inactive));
+        assert!(mgr.sessions.contains_key(&newer_inactive));
+        assert!(!mgr.sessions_by_channel_id[&1].contains(&oldest_inactive));
+
+        // Not full, nothing is evicted.
+        assert_eq!(mgr.make_room_for_session(), Ok(()));
+        assert_eq!(mgr.sessions.len(), 2);
+
+        // Full of activated sessions only: rejected, nothing is evicted.
+        mgr.remove_session(&newer_inactive);
+        insert_session(&mut mgr, true);
+        insert_session(&mut mgr, true);
+        assert_eq!(
+            mgr.make_room_for_session(),
+            Err(StatusCode::BadTooManySessions)
+        );
+        assert_eq!(mgr.sessions.len(), 3);
     }
 
     #[test]

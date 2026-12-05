@@ -509,11 +509,17 @@ fn same_certificate(a: Option<&X509>, b: Option<&X509>) -> bool {
 /// shall verify that the certificate the Client used to create the new SecureChannel is the
 /// same as the certificate used to create the original SecureChannel, and that the
 /// SecurityPolicy and SecurityMode are the same.
+///
+/// The Client must also supply a UserIdentityToken with the same ClientUserId as the token
+/// currently associated with the Session, and if an Anonymous UserIdentityToken is used,
+/// ActivateSession over a new SecureChannel shall fail if the SecureChannel is using Sign.
+/// `user_token` is the user the client authenticated as in this request.
 fn check_session_transfer(
     session: &Session,
     channel: &SecureChannel,
     security_policy: SecurityPolicy,
     security_mode: MessageSecurityMode,
+    user_token: &UserToken,
 ) -> Result<(), StatusCode> {
     if security_policy.to_uri() != session.security_policy_uri()
         || security_mode != session.message_security_mode()
@@ -539,6 +545,24 @@ fn check_session_transfer(
             channel.secure_channel_id()
         );
         return Err(StatusCode::BadSecurityChecksFailed);
+    }
+
+    if session.user_token() != Some(user_token) {
+        error!(
+            "activate session, rejected transfer of session {} to secure channel {}: the user identity differs from the one the session was activated with",
+            session.session_id(),
+            channel.secure_channel_id()
+        );
+        return Err(StatusCode::BadIdentityChangeNotSupported);
+    }
+
+    if user_token.is_anonymous() && security_mode == MessageSecurityMode::Sign {
+        error!(
+            "activate session, rejected transfer of anonymous session {} to secure channel {}, which uses Sign",
+            session.session_id(),
+            channel.secure_channel_id()
+        );
+        return Err(StatusCode::BadIdentityTokenRejected);
     }
 
     Ok(())
@@ -638,7 +662,13 @@ pub(crate) async fn activate_session(
 
         if session.is_activated() && session.secure_channel_id() != secure_channel_id {
             // The session is being transferred to a new channel.
-            check_session_transfer(&session, channel, security_policy, security_mode)?;
+            check_session_transfer(
+                &session,
+                channel,
+                security_policy,
+                security_mode,
+                &user_token,
+            )?;
             mgr.check_channel_session_limit(secure_channel_id)?;
         }
 
@@ -819,7 +849,7 @@ mod tests {
         let policy = SecurityPolicy::Basic256Sha256;
         let mode = MessageSecurityMode::SignAndEncrypt;
 
-        let session = Session::create(
+        let mut session = Session::create(
             info,
             NodeId::new(0, 1),
             1,
@@ -837,22 +867,30 @@ mod tests {
             ApplicationDescription::default(),
             mode,
         );
+        let alice = UserToken("alice".to_string());
+        session.activate(
+            1,
+            random::byte_string(32),
+            IdentityToken::None,
+            None,
+            alice.clone(),
+        );
 
-        // Same certificate, policy and mode: allowed.
+        // Same certificate, policy, mode and user: allowed.
         let channel = make_channel(2, policy, mode, Some(client_cert.clone()));
-        assert!(check_session_transfer(&session, &channel, policy, mode).is_ok());
+        assert!(check_session_transfer(&session, &channel, policy, mode, &alice).is_ok());
 
         // Different client certificate.
         let channel = make_channel(2, policy, mode, Some(other_cert));
         assert_eq!(
-            check_session_transfer(&session, &channel, policy, mode),
+            check_session_transfer(&session, &channel, policy, mode, &alice),
             Err(StatusCode::BadSecurityChecksFailed)
         );
 
         // No client certificate.
         let channel = make_channel(2, policy, mode, None);
         assert_eq!(
-            check_session_transfer(&session, &channel, policy, mode),
+            check_session_transfer(&session, &channel, policy, mode, &alice),
             Err(StatusCode::BadSecurityChecksFailed)
         );
 
@@ -864,17 +902,87 @@ mod tests {
             Some(client_cert.clone()),
         );
         assert_eq!(
-            check_session_transfer(&session, &channel, policy, MessageSecurityMode::Sign),
+            check_session_transfer(
+                &session,
+                &channel,
+                policy,
+                MessageSecurityMode::Sign,
+                &alice
+            ),
             Err(StatusCode::BadSecurityChecksFailed)
         );
 
         // Different security policy.
         let other_policy = SecurityPolicy::Aes128Sha256RsaOaep;
-        let channel = make_channel(2, other_policy, mode, Some(client_cert));
+        let channel = make_channel(2, other_policy, mode, Some(client_cert.clone()));
         assert_eq!(
-            check_session_transfer(&session, &channel, other_policy, mode),
+            check_session_transfer(&session, &channel, other_policy, mode, &alice),
             Err(StatusCode::BadSecurityChecksFailed)
         );
+
+        // Different user.
+        let channel = make_channel(2, policy, mode, Some(client_cert.clone()));
+        let bob = UserToken("bob".to_string());
+        assert_eq!(
+            check_session_transfer(&session, &channel, policy, mode, &bob),
+            Err(StatusCode::BadIdentityChangeNotSupported)
+        );
+        let anonymous = UserToken(ANONYMOUS_USER_TOKEN_ID.to_string());
+        assert_eq!(
+            check_session_transfer(&session, &channel, policy, mode, &anonymous),
+            Err(StatusCode::BadIdentityChangeNotSupported)
+        );
+    }
+
+    #[tokio::test]
+    async fn anonymous_session_transfer_fails_on_sign() {
+        let (_server, handle) = ServerBuilder::new_anonymous("anonymous transfer test")
+            .without_node_managers()
+            .build()
+            .expect("test server should build");
+        let client_cert = make_cert();
+        let policy = SecurityPolicy::Basic256Sha256;
+        let anonymous = UserToken(ANONYMOUS_USER_TOKEN_ID.to_string());
+
+        for (mode, expected) in [
+            (
+                MessageSecurityMode::Sign,
+                Err(StatusCode::BadIdentityTokenRejected),
+            ),
+            (MessageSecurityMode::SignAndEncrypt, Ok(())),
+        ] {
+            let mut session = Session::create(
+                handle.info(),
+                NodeId::new(0, 1),
+                1,
+                60_000,
+                0,
+                0,
+                UAString::from("opc.tcp://localhost"),
+                policy.to_uri().to_string(),
+                IdentityToken::None,
+                Some(client_cert.clone()),
+                None,
+                None,
+                random::byte_string(32),
+                UAString::from("anonymous-transfer-test"),
+                ApplicationDescription::default(),
+                mode,
+            );
+            session.activate(
+                1,
+                random::byte_string(32),
+                IdentityToken::None,
+                None,
+                anonymous.clone(),
+            );
+            let channel = make_channel(2, policy, mode, Some(client_cert.clone()));
+            assert_eq!(
+                check_session_transfer(&session, &channel, policy, mode, &anonymous),
+                expected,
+                "anonymous transfer to a {mode:?} channel"
+            );
+        }
     }
 
     fn insert_session(mgr: &mut SessionManager, activated: bool) -> NodeId {

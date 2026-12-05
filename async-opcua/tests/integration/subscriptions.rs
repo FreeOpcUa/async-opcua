@@ -1,11 +1,15 @@
 use std::{collections::HashMap, time::Duration};
 
-use crate::utils::{test_server, ChannelNotifications, TestNodeManager, Tester};
+use crate::utils::{default_server, test_server, ChannelNotifications, TestNodeManager, Tester};
 
 use super::utils::setup;
 use chrono::DateTime;
 use opcua::{
-    server::address_space::{AccessLevel, VariableBuilder},
+    server::{
+        address_space::{AccessLevel, VariableBuilder},
+        diagnostics::NamespaceMetadata,
+        node_manager::memory::simple_node_manager,
+    },
     types::{
         AttributeId, DataTypeId, DataValue, MonitoredItemCreateRequest, MonitoredItemModifyRequest,
         MonitoringMode, MonitoringParameters, NodeId, ObjectId, ReadValueId, ReferenceTypeId,
@@ -1111,3 +1115,42 @@ async fn test_event_subscriptions() {
 }
 
 // TODO: Add more detailed high level tests on subscriptions.
+
+#[tokio::test]
+async fn monitor_unknown_node() {
+    let namespace = NamespaceMetadata {
+        namespace_uri: "urn:simple".to_owned(),
+        ..Default::default()
+    };
+    let server = default_server().with_node_manager(simple_node_manager(namespace, "simple"));
+    let mut tester = Tester::new(server, false).await;
+    let session = tester
+        .connect_and_wait(
+            SecurityPolicy::None,
+            MessageSecurityMode::None,
+            IdentityToken::Anonymous,
+        )
+        .await
+        .unwrap();
+    let simple_namespace = tester.handle.get_namespace_index("urn:simple").unwrap();
+
+    let (notifs, _data, _) = ChannelNotifications::new();
+    let sub_id = session
+        .create_subscription(Duration::from_millis(100), 100, 20, 1000, 0, true, notifs)
+        .await
+        .unwrap();
+    let res = session
+        .create_monitored_items(
+            sub_id,
+            TimestampsToReturn::Both,
+            vec![
+                NodeId::new(0, "DoesNotExist").into(),
+                NodeId::new(simple_namespace, "DoesNotExist").into(),
+            ],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(res[0].result.status_code, StatusCode::BadNodeIdUnknown);
+    assert_eq!(res[1].result.status_code, StatusCode::BadNodeIdUnknown);
+}

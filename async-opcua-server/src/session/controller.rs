@@ -511,10 +511,12 @@ impl SessionController {
                 let deadline = {
                     let timeout = message.request_header().timeout_hint;
                     let max_timeout = self.info.config.max_timeout_ms;
-                    let timeout = if max_timeout == 0 {
-                        timeout
-                    } else {
-                        max_timeout.max(timeout)
+                    // `max_timeout_ms` caps the client's timeout hint. A hint of 0 means no
+                    // timeout, so it is replaced by the cap, if there is one.
+                    let timeout = match (timeout, max_timeout) {
+                        (t, 0) => t,
+                        (0, max) => max,
+                        (t, max) => t.min(max),
                     };
                     if timeout == 0 {
                         // Just set some huge value. A request taking a day can probably

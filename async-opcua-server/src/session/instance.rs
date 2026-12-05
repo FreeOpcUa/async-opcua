@@ -64,6 +64,8 @@ pub struct Session {
     message_security_mode: MessageSecurityMode,
     /// Time of last service request.
     last_service_request: ArcSwap<Instant>,
+    /// Time the session was created.
+    created_at: Instant,
     /// Continuation points for browse.
     browse_continuation_points: HashMap<ByteString, BrowseContinuationPoint>,
     /// Continuation points for history.
@@ -115,6 +117,7 @@ impl Session {
                 Duration::from_millis(session_timeout)
             },
             last_service_request: ArcSwap::new(Arc::new(Instant::now())),
+            created_at: Instant::now(),
             user_identity,
             locale_ids: None,
             max_request_message_size,
@@ -146,6 +149,11 @@ impl Session {
         } else {
             Ok(())
         }
+    }
+
+    /// Get the time the session was created.
+    pub fn created_at(&self) -> Instant {
+        self.created_at
     }
 
     /// Get the session timeout deadline.

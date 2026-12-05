@@ -10,14 +10,16 @@ use tracing::{debug, debug_span, error, trace, warn};
 
 use opcua_core::{
     comms::{
-        secure_channel::SecureChannel, security_header::SecurityHeader, tcp_types::ErrorMessage,
+        secure_channel::SecureChannel,
+        security_header::{AsymmetricSecurityHeader, SecurityHeader},
+        tcp_types::ErrorMessage,
         url::hostname_from_url,
     },
     config::Config,
     handle::AtomicHandle,
     sync::RwLock,
 };
-use opcua_crypto::{CertificateStore, SecureChannelRole, SecurityPolicy};
+use opcua_crypto::{CertificateStore, SecureChannelRole, SecurityPolicy, X509};
 use opcua_types::{
     ChannelSecurityToken, DateTime, FindServersResponse, GetEndpointsResponse, MessageSecurityMode,
     NodeId, OpenSecureChannelRequest, OpenSecureChannelResponse, ResponseHeader,
@@ -37,7 +39,7 @@ use crate::{
 
 use super::{
     instance::Session,
-    manager::{activate_session, close_session, SessionManager},
+    manager::{activate_session, close_session, same_certificate, SessionManager},
     message_handler::MessageHandler,
 };
 
@@ -336,11 +338,7 @@ impl SessionController {
                         }
                     },
                     Err(e) => {
-                        let _ = self.transport.enqueue_message_for_send(
-                            &mut self.channel,
-                            ServiceFault::new(&r.request_header, e).into(),
-                            id,
-                        );
+                        self.fatal_error(e, "OpenSecureChannel failed");
                         RequestProcessResult::Close
                     }
                 }
@@ -666,6 +664,74 @@ impl SessionController {
         Ok((id, session, user_token))
     }
 
+    /// Check that some endpoint offers the security policy and mode requested in an
+    /// OpenSecureChannel issue request. The policy has already been set on the channel from
+    /// the security header.
+    ///
+    /// OPC UA Part 4, 5.6.2.3: Bad_SecurityPolicyRejected and Bad_SecurityModeRejected are
+    /// returned when the policy or mode does not meet the requirements set by the Server.
+    fn check_endpoint_security(
+        &self,
+        security_mode: MessageSecurityMode,
+    ) -> Result<(), StatusCode> {
+        let security_policy = self.channel.security_policy();
+        let endpoints = self.info.config.endpoints.values();
+        let mut policy_offered = false;
+        for e in endpoints {
+            if e.security_policy() == security_policy {
+                policy_offered = true;
+                if e.message_security_mode() == security_mode {
+                    return Ok(());
+                }
+            }
+        }
+        if policy_offered {
+            error!("Rejecting secure channel, no endpoint offers security mode {security_mode:?} with policy {security_policy}");
+            Err(StatusCode::BadSecurityModeRejected)
+        } else {
+            error!(
+                "Rejecting secure channel, no endpoint offers security policy {security_policy}"
+            );
+            Err(StatusCode::BadSecurityPolicyRejected)
+        }
+    }
+
+    /// Check that an OpenSecureChannel renew request uses the same security policy, mode and
+    /// client certificate as the channel was issued with. Without this, a renew could change
+    /// the security of an established channel, for example turning it off with policy None.
+    ///
+    /// The policy has already been set on the channel from the security header of the renew
+    /// request, while the remote certificate has not yet been replaced.
+    fn check_renew_security(
+        &self,
+        security_header: &AsymmetricSecurityHeader,
+        security_mode: MessageSecurityMode,
+    ) -> Result<(), StatusCode> {
+        let Some((issued_policy, issued_mode)) = self.secure_channel_state.issued_security else {
+            error!("Asked to renew a secure channel with no recorded security");
+            return Err(StatusCode::BadUnexpectedError);
+        };
+        let security_policy = self.channel.security_policy();
+        if security_policy != issued_policy {
+            error!("Rejecting secure channel renew with security policy {security_policy}, the channel was issued with {issued_policy}");
+            return Err(StatusCode::BadSecurityPolicyRejected);
+        }
+        if security_mode != issued_mode {
+            error!("Rejecting secure channel renew with security mode {security_mode:?}, the channel was issued with {issued_mode:?}");
+            return Err(StatusCode::BadSecurityModeRejected);
+        }
+        let new_cert = if security_header.sender_certificate.is_null_or_empty() {
+            None
+        } else {
+            Some(X509::from_byte_string(&security_header.sender_certificate)?)
+        };
+        if !same_certificate(new_cert.as_ref(), self.channel.remote_cert().as_ref()) {
+            error!("Rejecting secure channel renew with a different client certificate than the channel was issued with");
+            return Err(StatusCode::BadSecurityChecksFailed);
+        }
+        Ok(())
+    }
+
     fn open_secure_channel(
         &mut self,
         security_header: &SecurityHeader,
@@ -686,11 +752,7 @@ impl SessionController {
                 "Client sent a different protocol version than it did in the HELLO - {} vs {}",
                 request.client_protocol_version, client_protocol_version
             );
-            return Ok(ServiceFault::new(
-                &request.request_header,
-                StatusCode::BadProtocolVersionUnsupported,
-            )
-            .into());
+            return Err(StatusCode::BadProtocolVersionUnsupported);
         }
 
         // Test the request type
@@ -712,11 +774,7 @@ impl SessionController {
                     && request.client_nonce.as_ref() == self.channel.remote_nonce()
                 {
                     error!("Client reused a nonce for a renew");
-                    return Ok(ServiceFault::new(
-                        &request.request_header,
-                        StatusCode::BadNonceInvalid,
-                    )
-                    .into());
+                    return Err(StatusCode::BadNonceInvalid);
                 }
 
                 // check to see if the secure channel has been issued before or not
@@ -724,6 +782,7 @@ impl SessionController {
                     error!("Asked to renew token on session that has never issued token");
                     return Err(StatusCode::BadUnexpectedError);
                 }
+                self.check_renew_security(security_header, request.security_mode)?;
                 self.secure_channel_state.renew_count += 1;
                 self.channel.secure_channel_id()
             }
@@ -733,11 +792,13 @@ impl SessionController {
         debug!("Message security mode == {:?}", request.security_mode);
         if matches!(request.security_mode, MessageSecurityMode::Invalid) {
             error!("Security mode is invalid");
-            return Ok(ServiceFault::new(
-                &request.request_header,
-                StatusCode::BadSecurityModeRejected,
-            )
-            .into());
+            return Err(StatusCode::BadSecurityModeRejected);
+        }
+
+        if request.request_type == SecurityTokenRequestType::Issue {
+            self.check_endpoint_security(request.security_mode)?;
+            self.secure_channel_state.issued_security =
+                Some((self.channel.security_policy(), request.security_mode));
         }
 
         // Process the request
@@ -797,6 +858,8 @@ struct SecureChannelState {
     secure_channel_id: Arc<AtomicHandle>,
     /// Last token id number
     last_token_id: u32,
+    /// Security policy and mode the channel was issued with.
+    issued_security: Option<(SecurityPolicy, MessageSecurityMode)>,
 }
 
 impl SecureChannelState {
@@ -806,6 +869,7 @@ impl SecureChannelState {
             issued: false,
             renew_count: 0,
             last_token_id: 0,
+            issued_security: None,
         }
     }
 

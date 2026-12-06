@@ -340,8 +340,8 @@ impl MessageHandler {
 
             message => {
                 debug!(
-                    "Message handler does not handle this kind of message {:?}",
-                    message
+                    "Message handler does not handle this kind of message {}",
+                    message.type_name()
                 );
                 HandleMessageResult::SyncMessage(Response {
                     message: ServiceFault::new(

@@ -7,15 +7,34 @@
 //! The OPC UA Core module holds functionality that is common to server and clients that make use of OPC UA.
 //! It contains message chunking, cryptography / pki, communications and standard handshake messages.
 
+/// Check whether OPCUA_TRACE_MESSAGES is set, which enables
+/// debug tracing of messages.
+fn trace_messages() -> bool {
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+    if ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    let enabled = match std::env::var("OPCUA_TRACE_MESSAGES") {
+        Ok(s) => s != "0",
+        Err(_) => false,
+    };
+
+    ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+
+    enabled
+}
+
 /// Contains debugging utility helper functions
 pub mod debug {
     use tracing::{enabled, trace};
+
+    use crate::trace_messages;
 
     /// Prints out the content of a slice in hex and visible char format to aid debugging. Format
     /// is similar to corresponding functionality in node-opcua
     pub fn log_buffer(message: &str, buf: &[u8]) {
         // No point doing anything unless debug level is on
-        if !enabled!(target: "hex", tracing::Level::TRACE) {
+        if !enabled!(target: "hex", tracing::Level::TRACE) || !trace_messages() {
             return;
         }
 

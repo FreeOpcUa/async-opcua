@@ -458,7 +458,7 @@ mod tests {
     use opcua_core::comms::message_chunk::MessageChunkType;
     use opcua_core::comms::secure_channel::SecureChannel;
     use opcua_core::sync::RwLock;
-    use opcua_crypto::{CertificateStore, SecureChannelRole};
+    use opcua_crypto::{CertificateStore, CertificateStoreConfig, SecureChannelRole};
     use opcua_types::{ContextOwned, NodeId};
 
     use super::*;
@@ -470,9 +470,10 @@ mod tests {
         TransportState,
         tokio::sync::oneshot::Receiver<Result<ResponseMessage, Error>>,
     ) {
-        let store = Arc::new(RwLock::new(CertificateStore::new(std::path::Path::new(
-            "/nonexistent/inbound-limits-test",
-        ))));
+        let store = Arc::new(CertificateStore::new(
+            std::path::Path::new("/nonexistent/inbound-limits-test"),
+            CertificateStoreConfig::default(),
+        ));
         let channel = Arc::new(RwLock::new(SecureChannel::new(
             store,
             SecureChannelRole::Client,

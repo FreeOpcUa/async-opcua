@@ -627,14 +627,17 @@ impl NodeManager for DiagnosticsNodeManager {
 
         for node in nodes_to_browse {
             if let Some(mut point) = node.take_continuation_point::<BrowseContinuationPoint>() {
-                if node.remaining() == 0 {
-                    break;
+                node.set_status(StatusCode::Good);
+                while node.remaining() > 0 {
+                    let Some(ref_desc) = point.nodes.pop_front() else {
+                        break;
+                    };
+                    // Node is already filtered.
+                    node.add_unchecked(ref_desc);
                 }
-                let Some(ref_desc) = point.nodes.pop_back() else {
-                    break;
-                };
-                // Node is already filtered.
-                node.add_unchecked(ref_desc);
+                if !point.nodes.is_empty() {
+                    node.set_next_continuation_point(point);
+                }
                 continue;
             }
 

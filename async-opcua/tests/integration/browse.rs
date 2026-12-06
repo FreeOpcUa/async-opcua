@@ -8,9 +8,11 @@ use opcua::{
         RelativePathElement, StatusCode, VariableTypeId,
     },
 };
-use opcua_client::browser::BrowseFilter;
+use opcua_client::{browser::BrowseFilter, Session};
 use opcua_nodes::DefaultTypeTree;
-use opcua_types::{AttributeId, ReadValueId, TimestampsToReturn, VariableId, Variant};
+use opcua_types::{
+    AttributeId, BrowseResult, QualifiedName, ReadValueId, TimestampsToReturn, VariableId, Variant,
+};
 
 fn hierarchical_desc(node_id: NodeId) -> BrowseDescription {
     BrowseDescription {
@@ -756,25 +758,7 @@ async fn browse_continuation_point_keeps_order() {
 #[tokio::test]
 async fn browse_namespace_metadata_node() {
     let (_tester, _nm, session) = setup().await;
-
-    let namespaces = session
-        .browse(
-            &[hierarchical_desc(ObjectId::Server_Namespaces.into())],
-            1000,
-            None,
-        )
-        .await
-        .unwrap();
-    let metadata_node = namespaces[0]
-        .references
-        .as_ref()
-        .unwrap()
-        .iter()
-        .find(|r| r.node_id.node_id.namespace != 0)
-        .unwrap()
-        .node_id
-        .node_id
-        .clone();
+    let metadata_node = namespace_metadata_node(&session).await;
 
     let r = session
         .browse(&[hierarchical_desc(metadata_node)], 1000, None)
@@ -783,4 +767,51 @@ async fn browse_namespace_metadata_node() {
 
     assert_eq!(r[0].status_code, StatusCode::Good);
     assert!(!r[0].references.as_ref().unwrap().is_empty());
+}
+
+async fn namespace_metadata_node(session: &Session) -> NodeId {
+    let namespaces = session
+        .browse(
+            &[hierarchical_desc(ObjectId::Server_Namespaces.into())],
+            1000,
+            None,
+        )
+        .await
+        .unwrap();
+    let references = namespaces[0].references.as_ref().unwrap();
+    let metadata = references
+        .iter()
+        .find(|r| r.node_id.node_id.namespace != 0)
+        .unwrap();
+    metadata.node_id.node_id.clone()
+}
+
+fn browse_names(result: &BrowseResult) -> Vec<QualifiedName> {
+    let references = result.references.as_ref().unwrap();
+    references.iter().map(|r| r.browse_name.clone()).collect()
+}
+
+#[tokio::test]
+async fn browse_namespace_metadata_node_with_continuation_points() {
+    let (_tester, _nm, session) = setup().await;
+    let metadata_node = namespace_metadata_node(&session).await;
+    let description = hierarchical_desc(metadata_node);
+
+    let all_at_once = session
+        .browse(std::slice::from_ref(&description), 1000, None)
+        .await
+        .unwrap();
+    let expected = browse_names(&all_at_once[0]);
+
+    let mut page = session.browse(&[description], 3, None).await.unwrap();
+    let mut paged = browse_names(&page[0]);
+    while !page[0].continuation_point.is_null() {
+        let point = page[0].continuation_point.clone();
+        page = session.browse_next(false, &[point]).await.unwrap();
+        assert_eq!(page[0].status_code, StatusCode::Good);
+        paged.extend(browse_names(&page[0]));
+    }
+
+    assert!(expected.len() > 6);
+    assert_eq!(paged, expected);
 }

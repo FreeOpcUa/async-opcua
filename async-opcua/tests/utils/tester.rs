@@ -249,8 +249,12 @@ pub fn copy_shared_certs(test_id: u16, desc: &ApplicationDescription) {
             Path::new("certs/server/private.pem"),
         )
         .unwrap();
+        // The client certificate must carry the application uri of the client.
         CertificateStore::create_certificate_and_key(
-            &desc.clone().into(),
+            &default_client(test_id, false)
+                .config()
+                .application_description()
+                .into(),
             true,
             Path::new("certs/client/cert.der"),
             Path::new("certs/client/private.pem"),

@@ -100,11 +100,13 @@ impl SessionManager {
         let client_certificate = if security_policy != SecurityPolicy::None {
             let cert = opcua_crypto::X509::from_byte_string(&request.client_certificate)?;
             let store = trace_read_lock!(certificate_store);
+            // The ApplicationUri of the clientDescription must match the client certificate
+            // (OPC UA Part 4, 5.7.2.1). A null uri is checked as an empty string, not skipped.
             store.validate_or_reject_application_instance_cert(
                 &cert,
                 security_policy,
                 None,
-                None,
+                Some(request.client_description.application_uri.as_ref()),
             )?;
             Some(cert)
         } else {

@@ -477,7 +477,7 @@ impl SecureChannel {
     /// for timeouts on the server.
     pub fn token_renewal_deadline(&self) -> Instant {
         let deadline =
-            self.token_created_at + Duration::seconds((self.token_lifetime as i64) * 4 / 3);
+            self.token_created_at + Duration::milliseconds((self.token_lifetime as i64) * 4 / 3);
         // Convert to instant by getting the time until expiration then adding that to now()
         let until_expiration = (deadline - DateTime::now()).num_milliseconds();
         if until_expiration < 0 {

@@ -718,7 +718,18 @@ impl SessionController {
             .config
             .max_secure_channel_token_lifetime_ms
             .min(request.requested_lifetime);
-        self.channel.set_token_lifetime(revised_lifetime);
+        let security_token = ChannelSecurityToken {
+            channel_id: self.channel.secure_channel_id(),
+            token_id: self.channel.token_id(),
+            created_at: DateTime::now(),
+            revised_lifetime,
+        };
+        // This also restarts the token's lifetime, which the renewal deadline and the
+        // expiry of the previous token's keys are measured from. Without it both stay
+        // measured from the first token, so once its lifetime has passed, a renewal
+        // drops the previous keys while the client may still be using them, and the
+        // channel times out however often the client renews.
+        self.channel.set_security_token(security_token.clone());
 
         self.channel
             .validate_secure_channel_nonce_length(&request.client_nonce)?;
@@ -737,12 +748,7 @@ impl SessionController {
         let response = OpenSecureChannelResponse {
             response_header: ResponseHeader::new_good(&request.request_header),
             server_protocol_version: 0,
-            security_token: ChannelSecurityToken {
-                channel_id: self.channel.secure_channel_id(),
-                token_id: self.channel.token_id(),
-                created_at: DateTime::now(),
-                revised_lifetime,
-            },
+            security_token,
             server_nonce: self.channel.local_nonce_as_byte_string(),
         };
         Ok(response.into())

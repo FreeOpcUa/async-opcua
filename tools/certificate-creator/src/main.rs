@@ -41,7 +41,11 @@ fn main() {
         };
 
         let _ = CertificateStore::create_certificate_and_key(
-            &x509_data, overwrite, &cert_path, &pkey_path,
+            ApplicationCertificateKind::RSA,
+            &x509_data,
+            overwrite,
+            &cert_path,
+            &pkey_path,
         )
         .map_err(|err| {
             eprintln!("Certificate creation failed, check above and reason \"{err}\" for errors");

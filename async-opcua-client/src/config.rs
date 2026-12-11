@@ -230,6 +230,12 @@ pub struct ClientConfig {
     /// Autocreates public / private keypair if they don't exist. For testing/samples only
     /// since you do not have control of the values
     pub(crate) create_sample_keypair: bool,
+    /// Regenerate the key pair if it is not usable as it is: if the certificate is expired, does
+    /// not contain the configured application URI, or does not belong to the private key, or if
+    /// only one of the certificate and private key exists. Only has an effect if
+    /// `create_sample_keypair` is set.
+    #[serde(default)]
+    pub(crate) regenerate_unusable_keypair: bool,
     /// Custom certificate path, to be used instead of the default .der certificate path
     pub(crate) certificate_path: Option<PathBuf>,
     /// Custom private key path, to be used instead of the default private key path
@@ -599,6 +605,7 @@ impl ClientConfig {
             application_uri: application_uri.into(),
             product_uri: String::new(),
             create_sample_keypair: false,
+            regenerate_unusable_keypair: false,
             certificate_path: None,
             private_key_path: None,
             trust_server_certs: false,

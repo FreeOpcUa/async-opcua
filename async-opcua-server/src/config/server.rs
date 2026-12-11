@@ -175,6 +175,12 @@ pub struct ServerConfig {
     /// since you do not have control of the values
     #[serde(default)]
     pub create_sample_keypair: bool,
+    /// Regenerate the key pair if it is not usable as it is: if the certificate is expired, does
+    /// not contain the configured application URI, or does not belong to the private key, or if
+    /// only one of the certificate and private key exists. Only has an effect if
+    /// `create_sample_keypair` is set.
+    #[serde(default)]
+    pub regenerate_unusable_keypair: bool,
     /// Path to a custom certificate, to be used instead of the default .der certificate
     #[serde(default)]
     pub certificate_path: Option<PathBuf>,
@@ -382,6 +388,7 @@ impl Default for ServerConfig {
             application_uri: String::new(),
             product_uri: String::new(),
             create_sample_keypair: false,
+            regenerate_unusable_keypair: false,
             certificate_path: None,
             private_key_path: None,
             pki_dir,

@@ -10,18 +10,20 @@ use tracing::{debug, debug_span, error, trace, warn};
 
 use opcua_core::{
     comms::{
-        secure_channel::SecureChannel, security_header::SecurityHeader, tcp_types::ErrorMessage,
+        secure_channel::SecureChannel,
+        security_header::{AsymmetricSecurityHeader, SecurityHeader},
+        tcp_types::ErrorMessage,
         url::hostname_from_url,
     },
     config::Config,
     handle::AtomicHandle,
     sync::RwLock,
 };
-use opcua_crypto::{CertificateStore, SecureChannelRole, SecurityPolicy};
+use opcua_crypto::{CertificateStore, SecureChannelRole, SecurityPolicy, X509};
 use opcua_types::{
     ChannelSecurityToken, DateTime, FindServersResponse, GetEndpointsResponse, MessageSecurityMode,
-    OpenSecureChannelRequest, OpenSecureChannelResponse, ResponseHeader, SecurityTokenRequestType,
-    ServiceFault, StatusCode,
+    NodeId, OpenSecureChannelRequest, OpenSecureChannelResponse, ResponseHeader,
+    SecurityTokenRequestType, ServiceFault, StatusCode,
 };
 use tokio_util::sync::CancellationToken;
 use tracing_futures::Instrument;
@@ -37,7 +39,7 @@ use crate::{
 
 use super::{
     instance::Session,
-    manager::{activate_session, close_session, SessionManager},
+    manager::{activate_session, close_session, same_certificate, SessionManager},
     message_handler::MessageHandler,
 };
 
@@ -71,13 +73,16 @@ pub(crate) enum ControllerCommand {
 
 type PendingMessageResponse = dyn Future<Output = Result<Response, String>> + Send + Sync + 'static;
 
+/// A request validated against its session: the numeric session ID, the session, and the user.
+type ValidatedRequest = (u32, Arc<RwLock<Session>>, UserToken);
+
 /// Master type managing a single connection.
 pub(crate) struct SessionController {
     channel: SecureChannel,
     transport: TcpTransport,
     secure_channel_state: SecureChannelState,
     session_manager: Arc<RwLock<SessionManager>>,
-    certificate_store: Arc<RwLock<CertificateStore>>,
+    certificate_store: Arc<CertificateStore>,
     message_handler: MessageHandler,
     pending_messages: FuturesUnordered<Pin<Box<PendingMessageResponse>>>,
     info: Arc<ServerInfo>,
@@ -93,7 +98,7 @@ pub(crate) struct SessionStarter<T> {
     connector: T,
     info: Arc<ServerInfo>,
     session_manager: Arc<RwLock<SessionManager>>,
-    certificate_store: Arc<RwLock<CertificateStore>>,
+    certificate_store: Arc<CertificateStore>,
     node_managers: NodeManagers,
     subscriptions: Arc<SubscriptionCache>,
 }
@@ -103,7 +108,7 @@ impl<T: Connector> SessionStarter<T> {
         connector: T,
         info: Arc<ServerInfo>,
         session_manager: Arc<RwLock<SessionManager>>,
-        certificate_store: Arc<RwLock<CertificateStore>>,
+        certificate_store: Arc<CertificateStore>,
         node_managers: NodeManagers,
         subscriptions: Arc<SubscriptionCache>,
     ) -> Self {
@@ -164,7 +169,13 @@ impl<T: Connector> SessionStarter<T> {
             self.node_managers,
             self.subscriptions,
         );
-        controller.run(command).await
+        let controller = controller.run(command).await;
+        // The connection is closed, clean up any sessions that were never activated.
+        let channel_id = controller.channel.secure_channel_id();
+        {
+            let mut mgr = trace_write_lock!(controller.session_manager);
+            mgr.clean_inactive_for_channel(channel_id);
+        }
     }
 }
 
@@ -172,7 +183,7 @@ impl SessionController {
     fn new(
         transport: TcpTransport,
         session_manager: Arc<RwLock<SessionManager>>,
-        certificate_store: Arc<RwLock<CertificateStore>>,
+        certificate_store: Arc<CertificateStore>,
         info: Arc<ServerInfo>,
         node_managers: NodeManagers,
         subscriptions: Arc<SubscriptionCache>,
@@ -197,7 +208,7 @@ impl SessionController {
         }
     }
 
-    async fn run(mut self, mut command: tokio::sync::mpsc::Receiver<ControllerCommand>) {
+    async fn run(mut self, mut command: tokio::sync::mpsc::Receiver<ControllerCommand>) -> Self {
         loop {
             let resp_fut = if self.pending_messages.is_empty() {
                 Either::Left(futures::future::pending::<Option<Result<Response, String>>>())
@@ -264,6 +275,8 @@ impl SessionController {
                 }
             }
         }
+
+        self
     }
 
     fn response_metrics(&self, msg: &Response) {
@@ -325,11 +338,7 @@ impl SessionController {
                         }
                     },
                     Err(e) => {
-                        let _ = self.transport.enqueue_message_for_send(
-                            &mut self.channel,
-                            ServiceFault::new(&r.request_header, e).into(),
-                            id,
-                        );
+                        self.fatal_error(e, "OpenSecureChannel failed");
                         RequestProcessResult::Close
                     }
                 }
@@ -473,7 +482,13 @@ impl SessionController {
                 let (session_id, session, user_token) =
                     match Self::validate_request(&message, session, &self.channel) {
                         Ok(s) => s,
-                        Err(e) => {
+                        Err((e, close_session)) => {
+                            if let Some(session_id) = close_session {
+                                // Release the read lock before taking the write lock.
+                                drop(mgr);
+                                trace_write_lock!(self.session_manager)
+                                    .close_unactivated_session(&session_id);
+                            }
                             self.info.diagnostics.inc_rejected_requests();
                             self.info.diagnostics.inc_security_rejected_requests();
                             match self
@@ -494,10 +509,12 @@ impl SessionController {
                 let deadline = {
                     let timeout = message.request_header().timeout_hint;
                     let max_timeout = self.info.config.max_timeout_ms;
-                    let timeout = if max_timeout == 0 {
-                        timeout
-                    } else {
-                        max_timeout.max(timeout)
+                    // `max_timeout_ms` caps the client's timeout hint. A hint of 0 means no
+                    // timeout, so it is replaced by the cap, if there is one.
+                    let timeout = match (timeout, max_timeout) {
+                        (t, 0) => t,
+                        (0, max) => max,
+                        (t, max) => t.min(max),
                     };
                     if timeout == 0 {
                         // Just set some huge value. A request taking a day can probably
@@ -603,28 +620,116 @@ impl SessionController {
         }
     }
 
+    /// Validate that a request may be made on its session.
+    ///
+    /// On failure, returns the response to send, and, if the session should be closed
+    /// because it received a request before it was activated, the ID of that session.
     fn validate_request(
         message: &RequestMessage,
         session: Option<Arc<RwLock<Session>>>,
         channel: &SecureChannel,
-    ) -> Result<(u32, Arc<RwLock<Session>>, UserToken), ResponseMessage> {
+    ) -> Result<ValidatedRequest, (ResponseMessage, Option<NodeId>)> {
         let header = message.request_header();
 
         let Some(session) = session else {
-            return Err(ServiceFault::new(header, StatusCode::BadSessionIdInvalid).into());
+            return Err((
+                ServiceFault::new(header, StatusCode::BadSessionIdInvalid).into(),
+                None,
+            ));
         };
 
-        let session_lock = trace_read_lock!(session);
-        let id = session_lock.session_id_numeric();
+        let (id, user_token) = {
+            let session_lock = trace_read_lock!(session);
+            let id = session_lock.session_id_numeric();
 
-        let user_token = (move || {
-            let token = session_lock.validate_activated()?;
-            session_lock.validate_secure_channel_id(channel.secure_channel_id())?;
-            session_lock.validate_timed_out()?;
-            Ok(token.clone())
-        })()
-        .map_err(|e| ServiceFault::new(header, e))?;
+            let user_token = (|| {
+                let token = session_lock.validate_activated()?;
+                session_lock.validate_secure_channel_id(channel.secure_channel_id())?;
+                session_lock.validate_timed_out()?;
+                Ok(token.clone())
+            })()
+            .map_err(|e| {
+                // OPC UA Part 4, 5.7.3.1: a request other than ActivateSession or CloseSession
+                // before the session is activated shall cause the server to close the session.
+                // Only do this for requests on the channel the session was created on, so that
+                // a request on some other channel cannot close a pending session.
+                let close = (e == StatusCode::BadSessionNotActivated
+                    && session_lock.secure_channel_id() == channel.secure_channel_id())
+                .then(|| session_lock.session_id().clone());
+                (ServiceFault::new(header, e).into(), close)
+            })?;
+            (id, user_token)
+        };
+
         Ok((id, session, user_token))
+    }
+
+    /// Check that some endpoint offers the security policy and mode requested in an
+    /// OpenSecureChannel issue request. The policy has already been set on the channel from
+    /// the security header.
+    ///
+    /// OPC UA Part 4, 5.6.2.3: Bad_SecurityPolicyRejected and Bad_SecurityModeRejected are
+    /// returned when the policy or mode does not meet the requirements set by the Server.
+    fn check_endpoint_security(
+        &self,
+        security_mode: MessageSecurityMode,
+    ) -> Result<(), StatusCode> {
+        let security_policy = self.channel.security_policy();
+        let endpoints = self.info.config.endpoints.values();
+        let mut policy_offered = false;
+        for e in endpoints {
+            if e.security_policy() == security_policy {
+                policy_offered = true;
+                if e.message_security_mode() == security_mode {
+                    return Ok(());
+                }
+            }
+        }
+        if policy_offered {
+            error!("Rejecting secure channel, no endpoint offers security mode {security_mode:?} with policy {security_policy}");
+            Err(StatusCode::BadSecurityModeRejected)
+        } else {
+            error!(
+                "Rejecting secure channel, no endpoint offers security policy {security_policy}"
+            );
+            Err(StatusCode::BadSecurityPolicyRejected)
+        }
+    }
+
+    /// Check that an OpenSecureChannel renew request uses the same security policy, mode and
+    /// client certificate as the channel was issued with. Without this, a renew could change
+    /// the security of an established channel, for example turning it off with policy None.
+    ///
+    /// The policy has already been set on the channel from the security header of the renew
+    /// request, while the remote certificate has not yet been replaced.
+    fn check_renew_security(
+        &self,
+        security_header: &AsymmetricSecurityHeader,
+        security_mode: MessageSecurityMode,
+    ) -> Result<(), StatusCode> {
+        let Some((issued_policy, issued_mode)) = self.secure_channel_state.issued_security else {
+            error!("Asked to renew a secure channel with no recorded security");
+            return Err(StatusCode::BadUnexpectedError);
+        };
+        let security_policy = self.channel.security_policy();
+        if security_policy != issued_policy {
+            error!("Rejecting secure channel renew with security policy {security_policy}, the channel was issued with {issued_policy}");
+            return Err(StatusCode::BadSecurityPolicyRejected);
+        }
+        if security_mode != issued_mode {
+            error!("Rejecting secure channel renew with security mode {security_mode:?}, the channel was issued with {issued_mode:?}");
+            return Err(StatusCode::BadSecurityModeRejected);
+        }
+        let new_cert = if security_header.sender_certificate.is_null_or_empty() {
+            None
+        } else {
+            Some(X509::from_byte_string(&security_header.sender_certificate)?)
+        };
+        if !same_certificate(new_cert.as_ref(), self.channel.remote_cert().as_ref()) {
+            error!("Rejecting secure channel renew with a different client certificate than the channel was issued with");
+            return Err(StatusCode::BadSecurityChecksFailed);
+        }
+        Ok(())
     }
 
     fn open_secure_channel(
@@ -647,11 +752,7 @@ impl SessionController {
                 "Client sent a different protocol version than it did in the HELLO - {} vs {}",
                 request.client_protocol_version, client_protocol_version
             );
-            return Ok(ServiceFault::new(
-                &request.request_header,
-                StatusCode::BadProtocolVersionUnsupported,
-            )
-            .into());
+            return Err(StatusCode::BadProtocolVersionUnsupported);
         }
 
         // Test the request type
@@ -673,11 +774,7 @@ impl SessionController {
                     && request.client_nonce.as_ref() == self.channel.remote_nonce()
                 {
                     error!("Client reused a nonce for a renew");
-                    return Ok(ServiceFault::new(
-                        &request.request_header,
-                        StatusCode::BadNonceInvalid,
-                    )
-                    .into());
+                    return Err(StatusCode::BadNonceInvalid);
                 }
 
                 // check to see if the secure channel has been issued before or not
@@ -685,6 +782,7 @@ impl SessionController {
                     error!("Asked to renew token on session that has never issued token");
                     return Err(StatusCode::BadUnexpectedError);
                 }
+                self.check_renew_security(security_header, request.security_mode)?;
                 self.secure_channel_state.renew_count += 1;
                 self.channel.secure_channel_id()
             }
@@ -694,11 +792,13 @@ impl SessionController {
         debug!("Message security mode == {:?}", request.security_mode);
         if matches!(request.security_mode, MessageSecurityMode::Invalid) {
             error!("Security mode is invalid");
-            return Ok(ServiceFault::new(
-                &request.request_header,
-                StatusCode::BadSecurityModeRejected,
-            )
-            .into());
+            return Err(StatusCode::BadSecurityModeRejected);
+        }
+
+        if request.request_type == SecurityTokenRequestType::Issue {
+            self.check_endpoint_security(request.security_mode)?;
+            self.secure_channel_state.issued_security =
+                Some((self.channel.security_policy(), request.security_mode));
         }
 
         // Process the request
@@ -764,6 +864,8 @@ struct SecureChannelState {
     secure_channel_id: Arc<AtomicHandle>,
     /// Last token id number
     last_token_id: u32,
+    /// Security policy and mode the channel was issued with.
+    issued_security: Option<(SecurityPolicy, MessageSecurityMode)>,
 }
 
 impl SecureChannelState {
@@ -773,6 +875,7 @@ impl SecureChannelState {
             issued: false,
             renew_count: 0,
             last_token_id: 0,
+            issued_security: None,
         }
     }
 

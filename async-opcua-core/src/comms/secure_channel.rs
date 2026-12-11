@@ -118,26 +118,23 @@ impl SecureChannel {
     /// Create a new secure channel with the given certificate store
     /// and role.
     pub fn new(
-        certificate_store: Arc<RwLock<CertificateStore>>,
+        certificate_store: Arc<CertificateStore>,
         role: SecureChannelRole,
         encoding_context: Arc<RwLock<ContextOwned>>,
     ) -> SecureChannel {
         let (cert, private_key) = {
-            let certificate_store = certificate_store.read();
-            let cert = match certificate_store.read_own_cert() {
+            let (cert, pkey) = match certificate_store
+                .read_own_key_pair(opcua_crypto::ApplicationCertificateKind::RSA)
+            {
+                Ok((cert, key)) => (Some(cert), Some(key)),
                 Err(e) => {
-                    error!("Failed to read own certificate: {e}. Check paths, crypto won't work");
-                    None
+                    tracing::error!(
+                        "Failed to load application certificate and/or private key: {e}"
+                    );
+                    (None, None)
                 }
-                Ok(r) => Some(r),
             };
-            let pkey = match certificate_store.read_own_pkey() {
-                Err(e) => {
-                    error!("Failed to read own private key: {e}. Check paths, crypto won't work");
-                    None
-                }
-                Ok(r) => Some(r),
-            };
+
             (cert, pkey)
         };
         SecureChannel {
@@ -188,6 +185,11 @@ impl SecureChannel {
     /// Set the application private key.
     pub fn set_private_key(&mut self, private_key: Option<PrivateKey>) {
         self.private_key = private_key;
+    }
+
+    /// Get the application private key.
+    pub fn private_key(&self) -> Option<&PrivateKey> {
+        self.private_key.as_ref()
     }
 
     /// Get the application security mode.

@@ -42,6 +42,16 @@ pub struct Limits {
     /// Maximum number of registered sessions before new ones are rejected.
     #[serde(default = "defaults::max_sessions")]
     pub max_sessions: usize,
+    /// Maximum number of sessions on a single secure channel. `0` means no limit.
+    #[serde(default)]
+    pub max_sessions_per_channel: usize,
+    /// Maximum number of activated sessions per non-anonymous user. `0` means no limit.
+    #[serde(default)]
+    pub max_sessions_per_user: usize,
+    /// Maximum number of activated anonymous sessions. All anonymous users share the same
+    /// identity, so this limits anonymous sessions in total. `0` means no limit.
+    #[serde(default)]
+    pub max_anonymous_sessions: usize,
 }
 
 impl Default for Limits {
@@ -60,6 +70,9 @@ impl Default for Limits {
             max_query_continuation_points: defaults::max_query_continuation_points(),
             operational: OperationalLimits::default(),
             max_sessions: defaults::max_sessions(),
+            max_sessions_per_channel: 0,
+            max_sessions_per_user: 0,
+            max_anonymous_sessions: 0,
         }
     }
 }
@@ -356,6 +369,9 @@ mod tests {
                 max_history_continuation_points: 500,
                 max_query_continuation_points: 500,
                 max_sessions: 20,
+                max_sessions_per_channel: 3,
+                max_sessions_per_user: 4,
+                max_anonymous_sessions: 10,
                 subscriptions: SubscriptionLimits {
                     max_subscriptions_per_session: 100,
                     max_pending_publish_requests: 20,

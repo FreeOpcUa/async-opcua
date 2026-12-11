@@ -19,7 +19,7 @@ use opcua_core::{
     sync::RwLock,
     ResponseMessage,
 };
-use opcua_crypto::{CertificateStore, SecurityPolicy};
+use opcua_crypto::{CertificateStore, CertificateStoreConfig, SecurityPolicy};
 use opcua_types::{
     ApplicationDescription, ContextOwned, DecodingOptions, EndpointDescription, Error,
     FindServersOnNetworkRequest, FindServersOnNetworkResponse, FindServersRequest,
@@ -38,7 +38,7 @@ pub struct Client {
     /// Client configuration
     pub(super) config: ClientConfig,
     /// Certificate store is where certificates go.
-    certificate_store: Arc<RwLock<CertificateStore>>,
+    certificate_store: Arc<CertificateStore>,
 }
 
 impl Client {
@@ -56,30 +56,31 @@ impl Client {
             None
         };
 
-        let (mut certificate_store, client_certificate, client_pkey) =
-            CertificateStore::new_with_x509_data(
-                &config.pki_dir,
-                false,
-                config.certificate_path.as_deref(),
-                config.private_key_path.as_deref(),
-                application_description,
+        let mut cert_config = CertificateStoreConfig::default()
+            .verify(config.verify_server_certs)
+            .trust_unknown(config.trust_server_certs);
+        if let (Some(cert), Some(key)) = (&config.certificate_path, &config.private_key_path) {
+            cert_config = cert_config.certificate_path(
+                opcua_crypto::ApplicationCertificateKind::RSA,
+                cert,
+                key,
             );
-        if client_certificate.is_none() || client_pkey.is_none() {
-            error!("Client is missing its application instance certificate and/or its private key. Encrypted endpoints will not function correctly.")
         }
 
-        // Clients may choose to skip additional server certificate validations
-        certificate_store.set_skip_verify_certs(!config.verify_server_certs);
+        let certificate_store = CertificateStore::new(&config.pki_dir, cert_config);
 
-        // Clients may choose to auto trust servers to save some messing around with rejected certs
-        certificate_store.set_trust_unknown_certs(config.trust_server_certs);
-
-        // The session retry policy dictates how many times to retry if connection to the server goes down
-        // and on what interval
+        if let Err(e) = certificate_store.ensure_key_pair(
+            opcua_crypto::ApplicationCertificateKind::RSA,
+            application_description,
+            config.regenerate_unusable_keypair,
+            Some(config.application_uri.as_str()),
+        ) {
+            error!("Failed to ensure application instance certificate key pair: {e}");
+        };
 
         Self {
             config,
-            certificate_store: Arc::new(RwLock::new(certificate_store)),
+            certificate_store: Arc::new(certificate_store),
         }
     }
 
@@ -753,7 +754,7 @@ impl Client {
     }
 
     /// Get the certificate store.
-    pub fn certificate_store(&self) -> &Arc<RwLock<CertificateStore>> {
+    pub fn certificate_store(&self) -> &Arc<CertificateStore> {
         &self.certificate_store
     }
 }

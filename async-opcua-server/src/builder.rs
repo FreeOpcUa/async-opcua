@@ -318,6 +318,15 @@ impl ServerBuilder {
         self
     }
 
+    /// Regenerate the key pair if it is not usable as it is: if the certificate is expired, does
+    /// not contain the configured application URI, or does not belong to the private key, or if
+    /// only one of the certificate and private key exists. Only has an effect if
+    /// `create_sample_keypair` is set.
+    pub fn regenerate_unusable_keypair(mut self, regenerate_unusable_keypair: bool) -> Self {
+        self.config.regenerate_unusable_keypair = regenerate_unusable_keypair;
+        self
+    }
+
     /// Path to a custom certificate, to be used instead of the default .der certificate
     pub fn certificate_path(mut self, certificate_path: impl Into<PathBuf>) -> Self {
         self.config.certificate_path = Some(certificate_path.into());
@@ -522,6 +531,25 @@ impl ServerBuilder {
     /// Maximum number of active sessions.
     pub fn max_sessions(mut self, max_sessions: usize) -> Self {
         self.config.limits.max_sessions = max_sessions;
+        self
+    }
+
+    /// Maximum number of sessions created on, or transferred to, a single secure channel.
+    /// `0` means no limit.
+    pub fn max_sessions_per_channel(mut self, max_sessions_per_channel: usize) -> Self {
+        self.config.limits.max_sessions_per_channel = max_sessions_per_channel;
+        self
+    }
+
+    /// Maximum number of activated sessions per non-anonymous user. `0` means no limit.
+    pub fn max_sessions_per_user(mut self, max_sessions_per_user: usize) -> Self {
+        self.config.limits.max_sessions_per_user = max_sessions_per_user;
+        self
+    }
+
+    /// Maximum number of activated anonymous sessions in total. `0` means no limit.
+    pub fn max_anonymous_sessions(mut self, max_anonymous_sessions: usize) -> Self {
+        self.config.limits.max_anonymous_sessions = max_anonymous_sessions;
         self
     }
 

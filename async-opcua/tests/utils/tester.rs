@@ -17,7 +17,7 @@ use opcua::{
 };
 use opcua_client::transport::TcpConnector;
 use opcua_core::config::Config;
-use opcua_crypto::CertificateStore;
+use opcua_crypto::{ApplicationCertificateKind, CertificateStore};
 use opcua_types::{ApplicationDescription, Error};
 use tokio::net::TcpListener;
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -213,7 +213,7 @@ pub fn default_server() -> ServerBuilder {
 pub fn default_client(test_id: u16, quick_timeout: bool) -> ClientBuilder {
     let client = ClientBuilder::new()
         .application_name("integration_client")
-        .application_uri("x")
+        .application_uri(CLIENT_APPLICATION_URI)
         .pki_dir(format!("./pki-client/{test_id}"))
         .create_sample_keypair(true)
         .trust_server_certs(true)
@@ -236,20 +236,30 @@ pub fn test_server() -> ServerBuilder {
 
 static SHARED_CERT_LOCK: Mutex<()> = Mutex::new(());
 
+/// Application URI of the test client. The client certificate must contain this URI,
+/// since the server checks it against the client's application description.
+pub const CLIENT_APPLICATION_URI: &str = "x";
+
 pub fn copy_shared_certs(test_id: u16, desc: &ApplicationDescription) {
     let _lck = SHARED_CERT_LOCK.lock();
     if !Path::new("certs").exists() {
         std::fs::create_dir_all("certs/server").unwrap();
         std::fs::create_dir_all("certs/client").unwrap();
         CertificateStore::create_certificate_and_key(
+            ApplicationCertificateKind::RSA,
             &desc.clone().into(),
             true,
             Path::new("certs/server/cert.der"),
             Path::new("certs/server/private.pem"),
         )
         .unwrap();
+        let client_desc = ApplicationDescription {
+            application_uri: CLIENT_APPLICATION_URI.into(),
+            ..desc.clone()
+        };
         CertificateStore::create_certificate_and_key(
-            &desc.clone().into(),
+            ApplicationCertificateKind::RSA,
+            &client_desc.into(),
             true,
             Path::new("certs/client/cert.der"),
             Path::new("certs/client/private.pem"),

@@ -1,8 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
-use opcua_core::{
-    comms::url::hostname_from_url, sync::RwLock, trace_read_lock, trace_write_lock, ResponseMessage,
-};
+use opcua_core::{comms::url::hostname_from_url, trace_read_lock, ResponseMessage};
 use opcua_crypto::{
     self, legacy_encrypt_secret, random, CertificateStore, PKey, SecurityPolicy, X509,
 };
@@ -45,7 +43,7 @@ pub struct CreateSession<'a> {
     client_certificate: Option<X509>,
     session_timeout: f64,
     max_response_message_size: u32,
-    certificate_store: &'a RwLock<CertificateStore>,
+    certificate_store: &'a CertificateStore,
     endpoint: &'a EndpointDescription,
     nonce_length: usize,
 
@@ -76,7 +74,7 @@ impl<'a> CreateSession<'a> {
 
     /// Create a new `CreateSession` request with the given data.
     pub fn new_manual(
-        certificate_store: &'a RwLock<CertificateStore>,
+        certificate_store: &'a CertificateStore,
         endpoint: &'a EndpointDescription,
         session_id: u32,
         timeout: Duration,
@@ -129,9 +127,10 @@ impl<'a> CreateSession<'a> {
     }
 
     /// Load the client certificate from the certificate store.
-    pub fn client_cert_from_store(mut self, certificate_store: &RwLock<CertificateStore>) -> Self {
-        let cert_store = trace_read_lock!(certificate_store);
-        self.client_certificate = cert_store.read_own_cert().ok();
+    pub fn client_cert_from_store(mut self, certificate_store: &CertificateStore) -> Self {
+        self.client_certificate = certificate_store
+            .read_own_cert(opcua_crypto::ApplicationCertificateKind::RSA)
+            .ok();
         self
     }
 
@@ -281,7 +280,7 @@ impl<'a> CreateSession<'a> {
         endpoint: &EndpointDescription,
         response: &CreateSessionResponse,
         security_policy: SecurityPolicy,
-        certificate_store: &RwLock<CertificateStore>,
+        certificate_store: &CertificateStore,
     ) -> Result<Option<X509>, Error> {
         if response.server_certificate.is_null_or_empty() {
             return Ok(None);
@@ -321,9 +320,8 @@ impl<'a> CreateSession<'a> {
         })?;
         let application_uri = endpoint.server.application_uri.as_ref();
 
-        let certificate_store = trace_write_lock!(certificate_store);
         certificate_store
-            .validate_or_reject_application_instance_cert(
+            .validate_application_instance_cert(
                 &server_certificate,
                 security_policy,
                 Some(&hostname),
@@ -440,7 +438,7 @@ impl ActivateSession {
         remote_cert: &Option<X509>,
         security_mode: MessageSecurityMode,
         channel_security_policy: SecurityPolicy,
-        certificate_store: &RwLock<CertificateStore>,
+        certificate_store: &CertificateStore,
     ) -> Result<(ExtensionObject, SignatureData), Error> {
         let user_token_type = match &self.identity_token {
             IdentityToken::Anonymous => UserTokenType::Anonymous,
@@ -501,9 +499,8 @@ impl ActivateSession {
                     ),
                 )
             })?;
-            let certificate_store = trace_write_lock!(certificate_store);
             certificate_store
-                .validate_or_reject_application_instance_cert(
+                .validate_application_instance_cert(
                     server_certificate,
                     security_policy,
                     Some(&hostname),

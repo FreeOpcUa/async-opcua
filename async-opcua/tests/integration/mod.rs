@@ -1,6 +1,7 @@
 mod browse;
 mod channel_renewal;
 mod core_tests;
+mod create_session;
 mod custom_types;
 mod decode_limits;
 mod methods;

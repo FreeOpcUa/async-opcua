@@ -256,7 +256,17 @@ impl Subscription {
         // or exceeds the publishing interval
         let elapsed = now - self.last_time_publishing_interval_elapsed;
         if elapsed >= self.publishing_interval {
-            self.last_time_publishing_interval_elapsed = now;
+            // Keep to the publishing interval's schedule. The subscription timer only
+            // fires every `subscription_poll_interval_ms`, so a tick that lands just short
+            // of the interval publishes on the next tick. Counting the next interval from
+            // that late tick would make each such interval a whole poll interval longer.
+            // A subscription more than an interval behind starts again from now, so it
+            // never publishes twice in a row to catch up.
+            self.last_time_publishing_interval_elapsed = if elapsed < self.publishing_interval * 2 {
+                self.last_time_publishing_interval_elapsed + self.publishing_interval
+            } else {
+                now
+            };
             true
         } else {
             false
@@ -870,6 +880,29 @@ mod tests {
             time + chrono::Duration::try_milliseconds(ms as i64).unwrap(),
             time_inst + Duration::from_millis(ms),
         )
+    }
+
+    #[test]
+    fn publishing_interval_keeps_its_schedule() {
+        let mut sub = Subscription::new(1, true, Duration::from_millis(1000), 100, 20, 1, 1000);
+        let start = Instant::now();
+        sub.last_time_publishing_interval_elapsed = start;
+        let ms = Duration::from_millis;
+
+        // A timer tick just short of the interval does not publish...
+        assert!(!sub.test_and_set_publishing_interval_elapsed(start + ms(999)));
+        // ...so the next tick, 100 ms later, does.
+        assert!(sub.test_and_set_publishing_interval_elapsed(start + ms(1099)));
+        // The next interval counts from the schedule, not from the late tick:
+        // it elapses at 2000 ms, not at 2099 ms.
+        assert!(!sub.test_and_set_publishing_interval_elapsed(start + ms(1999)));
+        assert!(sub.test_and_set_publishing_interval_elapsed(start + ms(2000)));
+        assert_eq!(sub.last_time_publishing_interval_elapsed, start + ms(2000));
+
+        // More than an interval behind: start again from now, without catching up.
+        assert!(sub.test_and_set_publishing_interval_elapsed(start + ms(4500)));
+        assert_eq!(sub.last_time_publishing_interval_elapsed, start + ms(4500));
+        assert!(!sub.test_and_set_publishing_interval_elapsed(start + ms(4600)));
     }
 
     #[test]

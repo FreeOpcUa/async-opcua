@@ -1,6 +1,6 @@
 use std::{future::Future, time::Duration};
 
-use opcua_types::{DateTime, DiagnosticBits, Error, IntegerId, NodeId, RequestHeader};
+use opcua_types::{DateTime, DiagnosticBits, Error, IntegerId, NodeId, RequestHeader, StatusCode};
 
 use crate::AsyncSecureChannel;
 
@@ -25,16 +25,28 @@ pub(crate) struct RequestHeaderBuilder {
     pub(crate) header: RequestHeader,
     pub(crate) timeout: Duration,
     pub(crate) session_id: u32,
+    pub(crate) pinned_session_id: Option<u32>,
 }
 
 impl RequestHeaderBuilder {
     /// Create a new request header builder from a session.
     /// This will use the session's authentication token and timeout.
     pub(super) fn new_from_session(session: &Session) -> Self {
+        // `Session::reset` clears the authentication token before it moves to a new session ID,
+        // and a new token is only set after that. Reading the ID on both sides of the token
+        // therefore guarantees the header carries no token but that of `session_id`, or none.
+        let (header, session_id) = loop {
+            let session_id = session.session_id();
+            let header = session.make_request_header();
+            if session.session_id() == session_id {
+                break (header, session_id);
+            }
+        };
         Self {
-            header: session.make_request_header(),
+            header,
             timeout: session.request_timeout,
-            session_id: session.session_id(),
+            session_id,
+            pinned_session_id: None,
         }
     }
 
@@ -58,6 +70,21 @@ impl RequestHeaderBuilder {
             },
             timeout,
             session_id,
+            pinned_session_id: None,
+        }
+    }
+
+    /// Refuse the request if it is pinned to a session other than the one its header was made for.
+    pub(crate) fn check_pinned_session(&self) -> Result<(), Error> {
+        match self.pinned_session_id {
+            Some(pinned) if pinned != self.session_id => Err(Error::new(
+                StatusCode::BadSessionIdInvalid,
+                format!(
+                    "Request is pinned to session {pinned}, but the session is now {}",
+                    self.session_id
+                ),
+            )),
+            _ => Ok(()),
         }
     }
 }
@@ -92,6 +119,21 @@ macro_rules! builder_base {
         /// Set the audit entry ID for the request.
         pub fn audit_entry_id(mut self, entry: impl Into<opcua_types::UAString>) -> Self {
             self.header.header.audit_entry_id = entry.into();
+            self
+        }
+
+        /// Only send this request on the session with internal ID `session_id`, as returned by
+        /// [`Session::session_id`](crate::Session::session_id).
+        ///
+        /// The internal ID changes when the client replaces a session the server no longer
+        /// accepts with a new one. Pin a request that names server-assigned IDs, such as
+        /// subscription or monitored item IDs, to the session those IDs came from: if the
+        /// request was built for a later session, sending it fails with `BadSessionIdInvalid`
+        /// and nothing is sent to the server. Read the session ID before the request that
+        /// obtained the IDs was built, and pin that request too, so the IDs cannot come from a
+        /// later session than the pin names.
+        pub fn pin_session(mut self, session_id: u32) -> Self {
+            self.header.pinned_session_id = Some(session_id);
             self
         }
 

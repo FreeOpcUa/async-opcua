@@ -148,6 +148,7 @@ impl UARequest for CreateSubscription {
     where
         Self: 'a,
     {
+        self.header.check_pinned_session()?;
         let request = CreateSubscriptionRequest {
             request_header: self.header.header,
             requested_publishing_interval: self.publishing_interval.as_millis() as f64,
@@ -295,6 +296,7 @@ impl UARequest for ModifySubscription {
     where
         Self: 'a,
     {
+        self.header.check_pinned_session()?;
         let span = debug_span!(
             "Sending ModifySubscription request",
             subscription_id = self.subscription_id,
@@ -407,6 +409,7 @@ impl UARequest for SetPublishingMode {
     where
         Self: 'a,
     {
+        self.header.check_pinned_session()?;
         let span = debug_span!(
             "Sending SetPublishingMode request",
              subscription_ids = ?self.subscription_ids,
@@ -524,6 +527,7 @@ impl UARequest for Publish {
     where
         Self: 'a,
     {
+        self.header.check_pinned_session()?;
         let span = debug_span!(
             "Sending Publish request",
             num_acks = self.acks.len(),
@@ -611,6 +615,7 @@ impl UARequest for Republish {
     where
         Self: 'a,
     {
+        self.header.check_pinned_session()?;
         let request = RepublishRequest {
             request_header: self.header.header,
             subscription_id: self.subscription_id,
@@ -712,6 +717,7 @@ impl UARequest for TransferSubscriptions {
     where
         Self: 'a,
     {
+        self.header.check_pinned_session()?;
         let span = debug_span!(
             "Sending TransferSubscriptions request",
             subscription_ids = ?self.subscription_ids,
@@ -806,6 +812,7 @@ impl UARequest for DeleteSubscriptions {
     where
         Self: 'a,
     {
+        self.header.check_pinned_session()?;
         let span = debug_span!(
             "Sending DeleteSubscriptions request",
             subscription_ids = ?self.subscription_ids
@@ -959,6 +966,7 @@ impl UARequest for CreateMonitoredItems<'_> {
     where
         Self: 'a,
     {
+        self.header.check_pinned_session()?;
         let span = debug_span!(
             "Sending CreateMonitoredItems request",
             subscription_id = self.subscription_id,
@@ -1126,6 +1134,7 @@ impl UARequest for ModifyMonitoredItems {
     where
         Self: 'a,
     {
+        self.header.check_pinned_session()?;
         let span = debug_span!(
             "Sending ModifyMonitoredItems request",
             subscription_id = self.subscription_id,
@@ -1262,6 +1271,7 @@ impl UARequest for SetMonitoringMode {
     where
         Self: 'a,
     {
+        self.header.check_pinned_session()?;
         let span = debug_span!(
             "Sending SetMonitoringMode request",
             subscription_id = self.subscription_id,
@@ -1408,6 +1418,7 @@ impl UARequest for SetTriggering {
     where
         Self: 'a,
     {
+        self.header.check_pinned_session()?;
         let span = debug_span!(
             "Sending SetTriggering request",
             subscription_id = self.subscription_id,
@@ -1556,6 +1567,7 @@ impl UARequest for DeleteMonitoredItems {
     where
         Self: 'a,
     {
+        self.header.check_pinned_session()?;
         let span = debug_span!(
             "Sending DeleteMonitoredItems request",
             subscription_id = self.subscription_id,

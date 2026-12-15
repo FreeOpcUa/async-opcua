@@ -154,8 +154,18 @@ impl SubscriptionState {
         }
     }
 
-    pub(crate) fn delete_subscription(&mut self, subscription_id: u32) -> Option<Subscription> {
+    /// Remove a subscription from the state, returning it if it was known. Note that this
+    /// does not delete the subscription on the server, and that any acknowledgements still
+    /// queued for it are dropped.
+    ///
+    /// Most users should simply call [`crate::Session::delete_subscription`]. This is for
+    /// subscriptions that no longer exist on the server or that belong to a session the
+    /// client has replaced, which a `DeleteSubscriptions` request on the current session must
+    /// not name.
+    pub fn delete_subscription(&mut self, subscription_id: u32) -> Option<Subscription> {
         let subscription = self.subscriptions.remove(&subscription_id);
+        self.acknowledgements
+            .retain(|ack| ack.subscription_id != subscription_id);
         self.heard_sequence_numbers.remove(&subscription_id);
         self.delivered_sequence_numbers.remove(&subscription_id);
         self.set_keep_alive_timeout();

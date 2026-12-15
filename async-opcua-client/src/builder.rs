@@ -297,7 +297,10 @@ impl ClientBuilder {
     /// subscriptions if that fails.
     ///
     /// Defaults to `true`. Note that if you disable this feature, you will need to
-    /// handle cleanup of the subscriptions in the session yourself.
+    /// handle cleanup of the subscriptions in the session yourself. After a new session
+    /// replaces the old one, its subscriptions stay in [`crate::Session::subscription_state`]
+    /// until you transfer them or remove them with
+    /// `session.subscription_state().lock().delete_subscription(id)`.
     pub fn recreate_subscriptions(mut self, recreate_subscriptions: bool) -> Self {
         self.config.recreate_subscriptions = recreate_subscriptions;
         self

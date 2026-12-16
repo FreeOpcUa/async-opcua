@@ -58,7 +58,7 @@ impl Decoder for TcpCodec {
     type Error = io::Error;
 
     fn decode(&mut self, buf: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        if buf.len() > MESSAGE_HEADER_LEN {
+        if buf.len() >= MESSAGE_HEADER_LEN {
             // Every OPC UA message has at least 8 bytes of header to be read to see what follows
 
             // Get the message header
@@ -71,6 +71,10 @@ impl Decoder for TcpCodec {
             // the message. The buffer needs to have at least that amount of bytes in it for the
             // whole message to be extracted.
             let message_size = message_header.message_size as usize;
+            if message_size < MESSAGE_HEADER_LEN {
+                error!("Codec got an invalid message size {message_size}");
+                return Err(StatusCode::BadDecodingError.into());
+            }
             if buf.len() >= message_size {
                 // Extract the message bytes from the buffer & decode them into a message
                 let mut buf = buf.split_to(message_size);
@@ -157,5 +161,43 @@ impl TcpCodec {
                 Err(StatusCode::BadCommunicationError)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::BytesMut;
+    use tokio_util::codec::Decoder;
+
+    use super::*;
+
+    fn frame(message_type: &[u8; 4], message_size: u32) -> BytesMut {
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(message_type);
+        buf.extend_from_slice(&message_size.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn rejects_frame_shorter_than_header() {
+        let mut codec = TcpCodec::new(DecodingOptions::default());
+        let mut buf = frame(b"MSGF", (MESSAGE_HEADER_LEN - 1) as u32);
+        assert!(codec.decode(&mut buf).is_err());
+    }
+
+    #[test]
+    fn header_only_frame_is_decoded_or_rejected() {
+        // With exactly the header buffered the codec must not wait for more bytes to
+        // discover that the declared size is already complete.
+        let mut codec = TcpCodec::new(DecodingOptions::default());
+        let mut buf = frame(b"HELF", MESSAGE_HEADER_LEN as u32);
+        assert!(codec.decode(&mut buf).is_err());
+    }
+
+    #[test]
+    fn partial_frame_waits_for_more_bytes() {
+        let mut codec = TcpCodec::new(DecodingOptions::default());
+        let mut buf = frame(b"MSGF", 24);
+        assert!(codec.decode(&mut buf).unwrap().is_none());
     }
 }

@@ -211,6 +211,7 @@ where
                 outgoing_recv,
                 config.max_chunk_count,
                 ack.send_buffer_size.min(config.recv_buffer_size as u32) as usize,
+                config.max_message_size,
             ),
             read: connection.reader,
             write: connection.writer,

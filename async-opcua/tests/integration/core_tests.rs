@@ -483,10 +483,11 @@ impl AuthManager for X509TokenPolicyAuthenticator {
 }
 
 /// Activates a session on a Basic256Sha256 endpoint whose X509 user token policy has
-/// `advertised_policy_uri`, with a user token signature created with `signing_policy`.
+/// `advertised_policy_uri`. If `client_signing_policy` is set, the client's copy of the
+/// policy is overwritten with it, to test a client that signs with another policy.
 async fn x509_token_policy_test(
     advertised_policy_uri: UAString,
-    signing_policy: SecurityPolicy,
+    client_signing_policy: Option<SecurityPolicy>,
 ) -> Result<(), StatusCode> {
     let server = test_server()
         .add_endpoint(
@@ -510,11 +511,10 @@ async fn x509_token_policy_test(
         .into_iter()
         .find(|e| e.endpoint_url.as_ref().ends_with("/x509_token_policy"))
         .unwrap();
-    // The client signs the token with the security policy of its copy of the user token policy.
-    // It would sign with no security policy for a null or empty uri, where a client that
-    // follows Part 4, 7.41 signs with the endpoint security policy.
-    for policy in endpoint.user_identity_tokens.iter_mut().flatten() {
-        policy.security_policy_uri = signing_policy.to_uri().into();
+    if let Some(signing_policy) = client_signing_policy {
+        for policy in endpoint.user_identity_tokens.iter_mut().flatten() {
+            policy.security_policy_uri = signing_policy.to_uri().into();
+        }
     }
 
     let (session, event_loop) = tester
@@ -536,28 +536,29 @@ async fn x509_token_policy_test(
 /// user token policy is null or empty (Part 4, 7.41).
 #[tokio::test]
 async fn x509_token_with_null_policy_uri_uses_the_endpoint_policy() {
-    x509_token_policy_test(UAString::null(), SecurityPolicy::Basic256Sha256)
+    x509_token_policy_test(UAString::null(), None)
         .await
         .unwrap();
 }
 
 #[tokio::test]
 async fn x509_token_with_empty_policy_uri_uses_the_endpoint_policy() {
-    x509_token_policy_test(UAString::from(""), SecurityPolicy::Basic256Sha256)
+    x509_token_policy_test(UAString::from(""), None)
         .await
         .unwrap();
 }
 
 #[tokio::test]
 async fn x509_token_with_null_policy_uri_rejects_another_policy() {
-    let res = x509_token_policy_test(UAString::null(), SecurityPolicy::Aes256Sha256RsaPss).await;
+    let res =
+        x509_token_policy_test(UAString::null(), Some(SecurityPolicy::Aes256Sha256RsaPss)).await;
     assert_eq!(res, Err(StatusCode::BadSecurityChecksFailed));
 }
 
 #[tokio::test]
 async fn x509_token_with_explicit_policy_uri_uses_that_policy() {
     let policy_uri = SecurityPolicy::Aes256Sha256RsaPss.to_uri();
-    x509_token_policy_test(policy_uri.into(), SecurityPolicy::Aes256Sha256RsaPss)
+    x509_token_policy_test(policy_uri.into(), None)
         .await
         .unwrap();
 }

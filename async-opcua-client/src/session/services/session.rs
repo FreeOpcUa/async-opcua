@@ -462,8 +462,8 @@ impl ActivateSession {
             ));
         };
         let security_policy = if policy.security_policy_uri.is_empty() {
-            // Assume None
-            SecurityPolicy::None
+            // A null or empty uri means the SecureChannel security policy applies (Part 4, 7.41).
+            channel_security_policy
         } else {
             SecurityPolicy::from_uri(policy.security_policy_uri.as_ref())
         };

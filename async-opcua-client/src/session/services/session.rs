@@ -161,6 +161,7 @@ impl UARequest for CreateSession<'_> {
     where
         Self: 'a,
     {
+        self.header.check_pinned_session()?;
         let security_policy = channel.security_policy();
 
         let span = info_span!(
@@ -682,6 +683,7 @@ impl UARequest for ActivateSession {
     where
         Self: 'a,
     {
+        self.header.check_pinned_session()?;
         let timeout = self.header.timeout;
         let span = info_span!("Sending ActivateSession request",
             endpoint = %self.endpoint.endpoint_url,
@@ -759,6 +761,7 @@ impl UARequest for CloseSession {
     where
         Self: 'a,
     {
+        self.header.check_pinned_session()?;
         let request = CloseSessionRequest {
             delete_subscriptions: self.delete_subscriptions,
             request_header: self.header.header,
@@ -825,6 +828,7 @@ impl UARequest for Cancel {
     where
         Self: 'a,
     {
+        self.header.check_pinned_session()?;
         let request = CancelRequest {
             request_header: self.header.header,
             request_handle: self.request_handle,

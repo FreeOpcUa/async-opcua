@@ -6,6 +6,7 @@ use crate::utils::{
 
 use super::utils::setup;
 use chrono::DateTime;
+use futures::StreamExt;
 use opcua::{
     server::{
         address_space::{AccessLevel, VariableBuilder},
@@ -20,9 +21,10 @@ use opcua::{
 };
 use opcua_client::{
     services::{
-        CreateMonitoredItems, CreateSubscription, Publish, Republish, TransferSubscriptions,
+        CreateMonitoredItems, CreateSubscription, DeleteSubscriptions, Publish, Republish,
+        TransferSubscriptions,
     },
-    IdentityToken, Subscription, UARequest,
+    IdentityToken, SessionConnectMode, SessionPollResult, Subscription, UARequest,
 };
 use opcua_core_namespace::events::{
     AuditHistoryBulkInsertEventType, AuditSecurityEventType, ProgressEventType,
@@ -1161,6 +1163,121 @@ async fn subscriptions_of_an_expired_session_are_removed() {
     })
     .await
     .expect("the subscriptions of the expired session were not removed");
+}
+
+/// After the client replaced a session the server no longer accepts, a request pinned to the old
+/// session is refused before it is sent, even when the subscription ID it names is live on the new
+/// session, and the old session's subscriptions can be dropped from client state without a
+/// `DeleteSubscriptions` being sent.
+#[tokio::test]
+async fn pinned_requests_are_refused_after_a_new_session_replaced_the_old_one() {
+    let mut tester = Tester::new_custom_client(
+        test_server(),
+        default_client(0, false).recreate_subscriptions(false),
+    )
+    .await;
+    // Transferring a subscription between anonymous sessions needs a signed channel.
+    let (session, event_loop) = tester
+        .connect(
+            SecurityPolicy::Aes256Sha256RsaPss,
+            MessageSecurityMode::SignAndEncrypt,
+            IdentityToken::Anonymous,
+        )
+        .await
+        .unwrap();
+    let (modes_tx, mut modes) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut stream = std::pin::pin!(event_loop.enter());
+        while let Some(Ok(activity)) = stream.next().await {
+            if let SessionPollResult::Reconnected(mode) = activity {
+                let _ = modes_tx.send(mode);
+            }
+        }
+    });
+    let first = timeout(Duration::from_secs(5), modes.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(first, SessionConnectMode::NewSession(_)));
+
+    let numeric_server_session_id = || {
+        let opcua::types::Identifier::Numeric(id) = session.server_session_id().identifier else {
+            panic!("Expected numeric session ID");
+        };
+        id
+    };
+    let subscriptions = tester.handle.subscriptions().clone();
+    let server_has = |server_session: u32, id: u32| {
+        subscriptions
+            .get_session_subscriptions(server_session)
+            .is_some_and(|subs| subs.lock().contains(id))
+    };
+
+    let old_session = session.session_id();
+    let old_server_session = numeric_server_session_id();
+    let mut subscription_ids = Vec::new();
+    for _ in 0..3 {
+        let (notifs, _data, _) = ChannelNotifications::new();
+        subscription_ids.push(
+            session
+                .create_subscription(Duration::from_millis(100), 1000, 20, 1000, 0, true, notifs)
+                .await
+                .unwrap(),
+        );
+    }
+    let [deleted, transferred, abandoned] = subscription_ids[..] else {
+        unreachable!()
+    };
+
+    let response = DeleteSubscriptions::new(&session)
+        .subscription(deleted)
+        .pin_session(old_session)
+        .send(session.channel())
+        .await
+        .unwrap();
+    assert_eq!(response.results.unwrap(), vec![StatusCode::Good]);
+    assert!(!server_has(old_server_session, deleted));
+
+    // Close the session without deleting its subscriptions and drop the connection, so the
+    // event loop cannot reactivate it and creates a new session instead. Not awaited: it waits
+    // to see the session disconnected, which it can miss once the reconnect is that fast.
+    let closing = session.clone();
+    tokio::spawn(async move { closing.disconnect_inner(false, false).await });
+    let mode = timeout(Duration::from_secs(5), modes.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(mode, SessionConnectMode::NewSession(_)));
+    assert_ne!(session.session_id(), old_session);
+    let new_server_session = numeric_server_session_id();
+
+    // Make the old ID name a live subscription of the new session, as a reused ID would after a
+    // server restart.
+    let response = TransferSubscriptions::new(&session)
+        .subscription(transferred)
+        .send(session.channel())
+        .await
+        .unwrap();
+    assert_eq!(response.results.unwrap()[0].status_code, StatusCode::Good);
+    assert!(server_has(new_server_session, transferred));
+
+    let err = DeleteSubscriptions::new(&session)
+        .subscription(transferred)
+        .pin_session(old_session)
+        .send(session.channel())
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), StatusCode::BadSessionIdInvalid);
+    assert!(server_has(new_server_session, transferred));
+
+    // With `recreate_subscriptions(false)` the old session's subscriptions stay in client state
+    // until they are removed.
+    {
+        let mut state = session.subscription_state().lock();
+        assert!(state.delete_subscription(abandoned).is_some());
+        assert!(!state.subscription_exists(abandoned));
+    }
+    assert!(server_has(old_server_session, abandoned));
 }
 
 // TODO: Add more detailed high level tests on subscriptions.

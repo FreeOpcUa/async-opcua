@@ -179,6 +179,7 @@ impl UARequest for Read {
     where
         Self: 'b,
     {
+        self.header.check_pinned_session()?;
         let span = debug_span!(
             "Sending Read request",
             nodes_to_read = self.nodes_to_read.len(),
@@ -304,6 +305,7 @@ impl UARequest for HistoryRead {
     where
         Self: 'b,
     {
+        self.header.check_pinned_session()?;
         let span = debug_span!(
             "Sending HistoryRead request",
             details = ?self.details,
@@ -403,6 +405,7 @@ impl UARequest for Write {
     where
         Self: 'a,
     {
+        self.header.check_pinned_session()?;
         let span = debug_span!(
             "Sending Write request",
             num_nodes_to_write = self.nodes_to_write.len()
@@ -500,6 +503,7 @@ impl UARequest for HistoryUpdate {
     where
         Self: 'a,
     {
+        self.header.check_pinned_session()?;
         let span = debug_span!(
             "Sending HistoryUpdate request",
             num_details = self.details.len()

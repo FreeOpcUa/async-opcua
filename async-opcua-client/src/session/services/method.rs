@@ -69,6 +69,7 @@ impl UARequest for Call {
     where
         Self: 'a,
     {
+        self.header.check_pinned_session()?;
         let span = debug_span!(
             "Sending Call request",
             num_method_calls = self.methods.len()

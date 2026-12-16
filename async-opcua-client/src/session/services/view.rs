@@ -91,6 +91,7 @@ impl UARequest for Browse {
     where
         Self: 'a,
     {
+        self.header.check_pinned_session()?;
         let span = debug_span!(
             "Sending Browse request",
             num_nodes_to_browse = self.nodes_to_browse.len()
@@ -194,6 +195,7 @@ impl UARequest for BrowseNext {
     where
         Self: 'a,
     {
+        self.header.check_pinned_session()?;
         let span = debug_span!(
             "Sending BrowseNext request",
             num_continuation_points = self.continuation_points.len(),
@@ -292,6 +294,7 @@ impl UARequest for TranslateBrowsePaths {
     where
         Self: 'a,
     {
+        self.header.check_pinned_session()?;
         let span = debug_span!(
             "Sending TranslateBrowsePathsToNodeIds request",
             num_browse_paths = self.browse_paths.len()
@@ -387,6 +390,7 @@ impl UARequest for RegisterNodes {
     where
         Self: 'a,
     {
+        self.header.check_pinned_session()?;
         let span = debug_span!(
             "Sending RegisterNodes request",
             num_nodes_to_register = self.nodes_to_register.len()
@@ -479,6 +483,7 @@ impl UARequest for UnregisterNodes {
     where
         Self: 'a,
     {
+        self.header.check_pinned_session()?;
         let span = debug_span!(
             "Sending UnregisterNodes request",
             num_nodes_to_unregister = self.nodes_to_unregister.len()

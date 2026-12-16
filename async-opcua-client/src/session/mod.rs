@@ -285,9 +285,12 @@ impl Session {
     /// session counter.
     pub(crate) fn reset(&self) {
         self.session_id.store(Arc::new(NodeId::null()));
+        // Clear the old token before moving to the new ID, so no request header pairs the new ID
+        // with the old session's token. See `RequestHeaderBuilder::new_from_session`.
+        self.channel.set_auth_token(NodeId::null());
         self.internal_session_id.store(
             NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
-            Ordering::Relaxed,
+            Ordering::Release,
         );
     }
 
@@ -314,8 +317,12 @@ impl Session {
     }
 
     /// The internal ID of the session, used to keep track of multiple sessions in the same program.
+    ///
+    /// The ID changes when the client creates a new session on the server because the old one
+    /// could not be reactivated, so it also identifies which server session server-assigned IDs,
+    /// such as subscription IDs, belong to. See `pin_session` on the request builders.
     pub fn session_id(&self) -> u32 {
-        self.internal_session_id.load(Ordering::Relaxed)
+        self.internal_session_id.load(Ordering::Acquire)
     }
 
     /// Get the current session ID. This is different from `session_id`, which is the client-side ID

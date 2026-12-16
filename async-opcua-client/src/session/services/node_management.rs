@@ -71,6 +71,7 @@ impl UARequest for AddNodes {
     where
         Self: 'a,
     {
+        self.header.check_pinned_session()?;
         let span = debug_span!(
             "Sending AddNodes request",
             num_nodes_to_add = self.nodes_to_add.len()
@@ -160,6 +161,7 @@ impl UARequest for AddReferences {
     where
         Self: 'a,
     {
+        self.header.check_pinned_session()?;
         let span = debug_span!(
             "Sending AddReferences request",
             num_references_to_add = self.references_to_add.len()
@@ -248,6 +250,7 @@ impl UARequest for DeleteNodes {
     where
         Self: 'a,
     {
+        self.header.check_pinned_session()?;
         let span = debug_span!(
             "Sending DeleteNodes request",
             num_nodes_to_delete = self.nodes_to_delete.len()
@@ -337,6 +340,7 @@ impl UARequest for DeleteReferences {
     where
         Self: 'a,
     {
+        self.header.check_pinned_session()?;
         let span = debug_span!(
             "Sending DeleteReferences request",
             num_references_to_delete = self.references_to_delete.len()

@@ -41,10 +41,11 @@ pub struct TransportState {
     pub channel_state: Arc<SecureChannelState>,
     /// Max pending incoming messages
     max_chunk_count: usize,
+    /// Max size of an incoming assembled message
+    max_message_size: usize,
     /// Last decoded sequence number
     sequence_numbers: SequenceNumberHandle,
     /// Max size of incoming chunks
-    #[allow(unused)]
     receive_buffer_size: usize,
 }
 
@@ -91,6 +92,7 @@ impl TransportState {
         outgoing_recv: RequestRecv,
         max_chunk_count: usize,
         receive_buffer_size: usize,
+        max_message_size: usize,
     ) -> Self {
         let legacy_sequence_numbers = channel_state
             .secure_channel()
@@ -103,6 +105,7 @@ impl TransportState {
             message_states: HashMap::new(),
             sequence_numbers: SequenceNumberHandle::new(legacy_sequence_numbers),
             max_chunk_count,
+            max_message_size,
             receive_buffer_size,
         }
     }
@@ -244,6 +247,34 @@ impl TransportState {
             return Ok(());
         };
 
+        // Check limits before buffering the chunk. Removing the message state makes any further
+        // chunks for the request ignored, so the sender cannot keep growing the buffer.
+        let accumulated_bytes = message_state
+            .chunks
+            .iter()
+            .map(|received| received.data_with_header.len())
+            .sum::<usize>()
+            .saturating_add(chunk.data.len());
+        if (self.max_chunk_count > 0 && message_state.chunks.len() >= self.max_chunk_count)
+            || (self.max_message_size > 0 && accumulated_bytes > self.max_message_size)
+            || (self.receive_buffer_size > 0 && chunk.data.len() > self.receive_buffer_size)
+        {
+            error!(
+                "Message {} exceeds negotiated chunk count, message size or chunk size limits",
+                req_id
+            );
+            // Removing the message state means that we ignore any further chunks.
+            let message_state = self.message_states.remove(&req_id).unwrap();
+            message_state.span.in_scope(|| {
+                let _ = message_state.callback.send(Err(Error::new(
+                    StatusCode::BadEncodingLimitsExceeded,
+                    "Incoming message exceeds negotiated chunk count, message size or chunk size limits",
+                )
+                .with_request_id(req_id)));
+            });
+            return Ok(());
+        }
+
         match chunk_info.message_header.is_final {
             MessageIsFinalType::Intermediate => {
                 let _h = message_state.span.enter();
@@ -257,23 +288,6 @@ impl TransportState {
                     header: chunk_info,
                     data_with_header: chunk.data,
                 });
-                if self.max_chunk_count > 0 && message_state.chunks.len() > self.max_chunk_count {
-                    error!(
-                        "Message has more than {} chunks, exceeding negotiated limits",
-                        self.max_chunk_count
-                    );
-                    drop(_h);
-                    // Removing the message state means that we ignore any further chunks.
-                    let message_state = self.message_states.remove(&req_id).unwrap();
-                    message_state.span.in_scope(|| {
-                        error!("Message {} exceeded max chunk count", req_id);
-                        let _ = message_state.callback.send(Err(Error::new(
-                            StatusCode::BadEncodingLimitsExceeded,
-                            "Message exceeded max chunk count",
-                        )
-                        .with_request_id(req_id)));
-                    });
-                }
             }
             MessageIsFinalType::FinalError => {
                 let err = match chunk.final_error_body(&chunk_info, &decoding_options) {
@@ -433,5 +447,135 @@ impl TransportState {
         }
 
         status
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use arc_swap::ArcSwap;
+    use opcua_core::comms::message_chunk::MessageChunkType;
+    use opcua_core::comms::secure_channel::SecureChannel;
+    use opcua_core::sync::RwLock;
+    use opcua_crypto::{CertificateStore, SecureChannelRole};
+    use opcua_types::{ContextOwned, NodeId};
+
+    use super::*;
+
+    fn transport(
+        max_chunks: usize,
+        max_message_size: usize,
+    ) -> (
+        TransportState,
+        tokio::sync::oneshot::Receiver<Result<ResponseMessage, Error>>,
+    ) {
+        let store = Arc::new(RwLock::new(CertificateStore::new(std::path::Path::new(
+            "/nonexistent/inbound-limits-test",
+        ))));
+        let channel = Arc::new(RwLock::new(SecureChannel::new(
+            store,
+            SecureChannelRole::Client,
+            Arc::new(RwLock::new(ContextOwned::default())),
+        )));
+        let state = Arc::new(SecureChannelState::new(
+            false,
+            channel,
+            Arc::new(ArcSwap::from_pointee(NodeId::null())),
+        ));
+        let (_sender, receiver) = tokio::sync::mpsc::channel(1);
+        let mut transport =
+            TransportState::new(state, receiver, max_chunks, 65536, max_message_size);
+        let (callback, result) = tokio::sync::oneshot::channel();
+        transport.message_states.insert(
+            1,
+            MessageState {
+                callback,
+                chunks: Vec::new(),
+                deadline: Instant::now() + Duration::from_secs(5),
+                span: tracing::Span::none(),
+            },
+        );
+        (transport, result)
+    }
+
+    fn chunk(
+        transport: &TransportState,
+        sequence: u32,
+        final_type: MessageIsFinalType,
+        body_bytes: usize,
+    ) -> MessageChunk {
+        MessageChunk::new(
+            sequence,
+            1,
+            MessageChunkType::Message,
+            final_type,
+            &transport.channel_state.secure_channel().read(),
+            &vec![0; body_bytes],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn final_chunk_counts_towards_incoming_chunk_limit() {
+        let (mut transport, mut result) = transport(64, 4 * 1024 * 1024);
+        for sequence in 1..=64 {
+            transport
+                .process_chunk(chunk(
+                    &transport,
+                    sequence,
+                    MessageIsFinalType::Intermediate,
+                    1,
+                ))
+                .unwrap();
+        }
+        assert!(result.try_recv().is_err());
+
+        transport
+            .process_chunk(chunk(&transport, 65, MessageIsFinalType::Final, 1))
+            .unwrap();
+        assert_eq!(
+            result.try_recv().unwrap().unwrap_err().status(),
+            StatusCode::BadEncodingLimitsExceeded
+        );
+        assert!(transport.message_states.is_empty());
+    }
+
+    #[test]
+    fn accumulated_incoming_wire_bytes_are_bounded() {
+        let (mut transport, mut result) = transport(0, 4 * 1024 * 1024);
+        for sequence in 1..=64 {
+            let incoming = chunk(
+                &transport,
+                sequence,
+                MessageIsFinalType::Intermediate,
+                65512,
+            );
+            assert_eq!(incoming.data.len(), 65536);
+            transport.process_chunk(incoming).unwrap();
+        }
+        assert!(result.try_recv().is_err());
+
+        transport
+            .process_chunk(chunk(&transport, 65, MessageIsFinalType::Final, 1))
+            .unwrap();
+        assert_eq!(
+            result.try_recv().unwrap().unwrap_err().status(),
+            StatusCode::BadEncodingLimitsExceeded
+        );
+        assert!(transport.message_states.is_empty());
+    }
+
+    #[test]
+    fn incoming_chunk_bytes_are_bounded() {
+        let (mut transport, mut result) = transport(0, 0);
+        transport
+            .process_chunk(chunk(&transport, 1, MessageIsFinalType::Final, 65513))
+            .unwrap();
+        assert_eq!(
+            result.try_recv().unwrap().unwrap_err().status(),
+            StatusCode::BadEncodingLimitsExceeded
+        );
+        assert!(transport.message_states.is_empty());
     }
 }

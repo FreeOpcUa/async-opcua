@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+### Client
+
+#### Added
+
+ - Add `ClientBuilder::application_certificate`, which holds the application certificate and private key of the client in memory. The client then neither reads nor writes any file for its own identity, and creates no PKI directories.
+ - Add `ClientBuilder::certificate_validator`, which decides in code whether a server certificate is trusted, instead of the `trusted` and `rejected` directories.
+ - Add `Client::new_with_certificate_store`, to create a client from a custom `CertificateStore`.
+
+#### Fixed
+
+ - Validate the server certificate before signing over it for an X509 user identity token on an unsecured channel, as is already done before encrypting a username or issued token.
+
+### Common
+
+#### Added
+
+ - Add `CertificateStore::new_in_memory` and `CertificateStore::set_own_key_pair`, for a certificate store with no PKI root that never reads or writes any file.
+ - Add the `CertificateValidator` trait, `CertificateValidationContext` and `CertificateUsage`, set with `CertificateStoreConfig::certificate_validator`, and `CertificateStore::validate_certificate`.
+ - Add `X509::sha256_fingerprint`.
+
+#### Changed
+
+ - Breaking: `CertificateStore::trusted_certs_dir` and `rejected_certs_dir` now return `Option<PathBuf>`, which is `None` for a store with no PKI root.
+
 ## [0.19.0] - 2026-07-18
 
 A number of smaller fixes, as well as some improvements to codegen, and the release of the `async-opcua-codegen` crate.

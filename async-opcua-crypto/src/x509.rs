@@ -859,6 +859,18 @@ impl X509 {
         Thumbprint::new(&digest)
     }
 
+    /// The SHA-256 digest of the DER form of the certificate.
+    ///
+    /// Unlike the SHA-1 [`thumbprint`](Self::thumbprint) this is suitable for pinning a
+    /// certificate. If the certificate was decoded from a chain, only the leaf is hashed.
+    pub fn sha256_fingerprint(&self) -> [u8; 32] {
+        use sha2::Digest;
+        use x509_cert::der::Encode;
+
+        let der = self.value.to_der().unwrap();
+        sha2::Sha256::digest(&der).into()
+    }
+
     /// Turn the Asn1 values into useful portable types
     pub fn not_before(&self) -> Result<ChronoUtc, X509Error> {
         let dur = self

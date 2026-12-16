@@ -19,7 +19,9 @@ use opcua_core::{
     sync::RwLock,
     ResponseMessage,
 };
-use opcua_crypto::{CertificateStore, CertificateStoreConfig, SecurityPolicy};
+use opcua_crypto::{
+    CertificateStore, CertificateStoreConfig, CertificateValidator, SecurityPolicy,
+};
 use opcua_types::{
     ApplicationDescription, ContextOwned, DecodingOptions, EndpointDescription, Error,
     FindServersOnNetworkRequest, FindServersOnNetworkResponse, FindServersRequest,
@@ -50,12 +52,35 @@ impl Client {
     ///
     /// * `config` - Client configuration object.
     pub fn new(config: ClientConfig) -> Self {
-        let application_description = if config.create_sample_keypair {
-            Some(config.application_description())
-        } else {
-            None
-        };
+        let certificate_store = Self::pki_certificate_store(&config, None);
+        Self::new_with_certificate_store(config, certificate_store)
+    }
 
+    /// Create a new client from config and a custom [`CertificateStore`], for example one with no
+    /// PKI root created with [`CertificateStore::new_in_memory`].
+    ///
+    /// The store provides the identity of the client and decides which server certificates are
+    /// trusted, so the `pki_dir`, `certificate_path`, `private_key_path`, `create_sample_keypair`,
+    /// `regenerate_unusable_keypair`, `verify_server_certs` and `trust_server_certs` options of
+    /// the config are not used. The store is used as it is, so it must already hold the
+    /// application certificate and private key of the client.
+    ///
+    /// Note that this does not make any connection to the server.
+    pub fn new_with_certificate_store(
+        config: ClientConfig,
+        certificate_store: impl Into<Arc<CertificateStore>>,
+    ) -> Self {
+        Self {
+            config,
+            certificate_store: certificate_store.into(),
+        }
+    }
+
+    /// The configuration of the certificate store described by `config`.
+    pub(crate) fn certificate_store_config(
+        config: &ClientConfig,
+        validator: Option<Arc<dyn CertificateValidator>>,
+    ) -> CertificateStoreConfig {
         let mut cert_config = CertificateStoreConfig::default()
             .verify(config.verify_server_certs)
             .trust_unknown(config.trust_server_certs);
@@ -66,8 +91,28 @@ impl Client {
                 key,
             );
         }
+        if let Some(validator) = validator {
+            cert_config = cert_config.certificate_validator(validator);
+        }
+        cert_config
+    }
 
-        let certificate_store = CertificateStore::new(&config.pki_dir, cert_config);
+    /// Build the PKI directory backed certificate store described by `config`, and make sure
+    /// that it has a key pair.
+    pub(crate) fn pki_certificate_store(
+        config: &ClientConfig,
+        validator: Option<Arc<dyn CertificateValidator>>,
+    ) -> CertificateStore {
+        let application_description = if config.create_sample_keypair {
+            Some(config.application_description())
+        } else {
+            None
+        };
+
+        let certificate_store = CertificateStore::new(
+            &config.pki_dir,
+            Self::certificate_store_config(config, validator),
+        );
 
         if let Err(e) = certificate_store.ensure_key_pair(
             opcua_crypto::ApplicationCertificateKind::RSA,
@@ -77,11 +122,7 @@ impl Client {
         ) {
             error!("Failed to ensure application instance certificate key pair: {e}");
         };
-
-        Self {
-            config,
-            certificate_store: Arc::new(certificate_store),
-        }
+        certificate_store
     }
 
     /// Get a new session builder that can be used to build a session dynamically.

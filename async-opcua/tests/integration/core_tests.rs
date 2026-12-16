@@ -1,4 +1,5 @@
 use std::{
+    path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -14,7 +15,10 @@ use opcua::{
     client::{ClientBuilder, IdentityToken, UARequest},
     core::comms::tcp_codec::{Message, TcpCodec},
     core::config::Config,
-    crypto::{CertificateStore, SecurityPolicy, Thumbprint, X509},
+    crypto::{
+        CertificateStore, CertificateUsage, CertificateValidationContext, CertificateValidator,
+        SecurityPolicy, Thumbprint, X509,
+    },
     types::{
         ApplicationType, DecodingOptions, MessageSecurityMode, NodeId, ReadValueId, StatusCode,
         TimestampsToReturn, VariableId, Variant,
@@ -1082,4 +1086,194 @@ async fn open_secure_channel_requires_offered_security() {
         )
         .await
         .unwrap();
+}
+
+type SeenUsages = Arc<std::sync::Mutex<Vec<CertificateUsage>>>;
+
+/// A validator that records the usage it was called with and returns `result` for every
+/// certificate.
+fn recording_validator(
+    seen: &SeenUsages,
+    result: Result<(), StatusCode>,
+) -> impl CertificateValidator + 'static {
+    let seen = seen.clone();
+    move |_: &X509, context: &CertificateValidationContext<'_>| {
+        seen.lock().unwrap().push(context.usage);
+        result.map_err(|status| Error::new(status, "rejected by the test validator"))
+    }
+}
+
+/// Waits for the session to either connect, or end with a status code.
+async fn connect_result(
+    session: Arc<opcua_client::Session>,
+    event_loop: opcua_client::SessionEventLoop<opcua_client::transport::TcpConnector>,
+) -> Result<Arc<opcua_client::Session>, StatusCode> {
+    let event_loop = event_loop.spawn();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::select! {
+            true = session.wait_for_connection() => Ok(session.clone()),
+            status = event_loop => Err(status.unwrap()),
+        }
+    })
+    .await
+    .expect("session was neither activated nor rejected")
+}
+
+#[tokio::test]
+async fn in_memory_client_connects_sign_and_encrypt_without_pki_files() {
+    let mut tester = Tester::new_default_server(true).await;
+    let client_certificate = CertificateStore::read_cert(Path::new("certs/client/cert.der"))
+        .expect("shared client certificate");
+    let client_key = CertificateStore::read_pkey(Path::new("certs/client/private.pem"))
+        .expect("shared client private key");
+    let server_der = std::fs::read("certs/server/cert.der").unwrap();
+
+    let tmp = tempdir::TempDir::new("in-memory-client").unwrap();
+    let pki_dir = tmp.path().join("must-not-exist");
+
+    let seen: SeenUsages = Arc::default();
+    let seen_inner = seen.clone();
+    let expected = server_der.clone();
+    let client = crate::utils::default_client(tester.test_id, true)
+        .pki_dir(&pki_dir)
+        .create_sample_keypair(true)
+        .application_certificate(client_certificate, client_key)
+        .certificate_validator(
+            move |cert: &X509, context: &CertificateValidationContext<'_>| {
+                seen_inner.lock().unwrap().push(context.usage);
+                if cert.to_der().unwrap() == expected {
+                    Ok(())
+                } else {
+                    Err(Error::new(
+                        StatusCode::BadCertificateUntrusted,
+                        "unexpected server certificate",
+                    ))
+                }
+            },
+        )
+        .trust_server_certs(false)
+        .client()
+        .unwrap();
+    tester.client = client;
+
+    let (session, event_loop) = tester
+        .connect(
+            SecurityPolicy::Basic256Sha256,
+            MessageSecurityMode::SignAndEncrypt,
+            IdentityToken::Anonymous,
+        )
+        .await
+        .unwrap();
+    let session = connect_result(session, event_loop).await.unwrap();
+
+    assert!(seen
+        .lock()
+        .unwrap()
+        .contains(&CertificateUsage::SecureChannel));
+    assert!(!pki_dir.exists(), "the in-memory client created PKI files");
+    session.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn certificate_validator_gates_password_on_none_channel() {
+    let authentication_count = Arc::new(AtomicUsize::new(0));
+    let authenticator = Arc::new(EncryptingUserAuthenticator {
+        authentication_count: authentication_count.clone(),
+        authentication_received: Arc::new(Notify::new()),
+    });
+
+    for accept in [false, true] {
+        let seen: SeenUsages = Arc::default();
+        let result = if accept {
+            Ok(())
+        } else {
+            Err(StatusCode::BadCertificateUntrusted)
+        };
+        let client = crate::utils::default_client(0, true)
+            .certificate_validator(recording_validator(&seen, result))
+            .session_retry_limit(0);
+        let mut tester =
+            Tester::new_custom_client(encrypted_user_token_server(authenticator.clone()), client)
+                .await;
+        let (session, event_loop) = tester
+            .connect_path(
+                SecurityPolicy::None,
+                MessageSecurityMode::None,
+                IdentityToken::UserName("test-user".into(), "test-password".into()),
+                "encrypted_user",
+            )
+            .await
+            .unwrap();
+        let connected = connect_result(session, event_loop).await;
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![CertificateUsage::UserTokenEncryption]
+        );
+        if accept {
+            connected.unwrap().disconnect().await.unwrap();
+            assert_eq!(authentication_count.load(Ordering::SeqCst), 1);
+        } else {
+            assert_eq!(connected.err(), Some(StatusCode::BadCertificateUntrusted));
+            assert_eq!(authentication_count.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn certificate_validator_status_surfaces() {
+    let seen: SeenUsages = Arc::default();
+    let client = crate::utils::default_client(0, true)
+        .certificate_validator(recording_validator(
+            &seen,
+            Err(StatusCode::BadCertificateTimeInvalid),
+        ))
+        .session_retry_limit(0);
+    let mut tester = Tester::new_custom_client(default_server(), client).await;
+    let res = match tester
+        .connect(
+            SecurityPolicy::Basic256Sha256,
+            MessageSecurityMode::SignAndEncrypt,
+            IdentityToken::Anonymous,
+        )
+        .await
+    {
+        Ok((session, event_loop)) => connect_result(session, event_loop).await.err(),
+        Err(e) => Some(e.status()),
+    };
+    assert_eq!(res, Some(StatusCode::BadCertificateTimeInvalid));
+    assert!(!seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn x509_token_over_none_validates_server_certificate() {
+    for accept in [false, true] {
+        let seen: SeenUsages = Arc::default();
+        let result = if accept {
+            Ok(())
+        } else {
+            Err(StatusCode::BadCertificateUntrusted)
+        };
+        let client = crate::utils::default_client(0, true)
+            .certificate_validator(recording_validator(&seen, result))
+            .session_retry_limit(0);
+        let mut tester = Tester::new_custom_client(default_server(), client).await;
+        let (session, event_loop) = tester
+            .connect(
+                SecurityPolicy::None,
+                MessageSecurityMode::None,
+                client_x509_token().unwrap(),
+            )
+            .await
+            .unwrap();
+        let connected = connect_result(session, event_loop).await;
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![CertificateUsage::UserTokenSignature]
+        );
+        if accept {
+            connected.unwrap().disconnect().await.unwrap();
+        } else {
+            assert_eq!(connected.err(), Some(StatusCode::BadCertificateUntrusted));
+        }
+    }
 }

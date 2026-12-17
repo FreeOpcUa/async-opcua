@@ -45,6 +45,10 @@ pub struct AsyncSecureChannel {
 
     request_send: ArcSwapOption<RequestSend>,
     encoding_context: Arc<RwLock<ContextOwned>>,
+    /// The last server nonce of the session, from the CreateSession or ActivateSession
+    /// response. The next ActivateSession uses it to prove possesion of the client certificate
+    /// and user token (Part 4, 5.7.3).
+    session_nonce: ArcSwap<ByteString>,
 }
 
 /// Event loop for a secure channel. This must be polled to make progress.
@@ -84,7 +88,7 @@ impl AsyncSecureChannel {
         auth_token: &NodeId,
     ) -> Result<(), Error> {
         let mut secure_channel = trace_write_lock!(self.secure_channel);
-        secure_channel.set_remote_nonce_from_byte_string(nonce)?;
+        self.set_session_nonce(secure_channel.security_policy(), nonce)?;
         secure_channel.set_remote_cert(certificate);
         self.set_auth_token(auth_token.clone());
         Ok(())
@@ -94,8 +98,33 @@ impl AsyncSecureChannel {
         &self,
         server_nonce: &ByteString,
     ) -> Result<(), Error> {
-        let mut secure_channel = trace_write_lock!(self.secure_channel);
-        secure_channel.set_remote_nonce_from_byte_string(server_nonce)
+        self.set_session_nonce(self.security_policy(), server_nonce)
+    }
+
+    fn set_session_nonce(
+        &self,
+        security_policy: SecurityPolicy,
+        nonce: &ByteString,
+    ) -> Result<(), Error> {
+        if nonce.is_null() && security_policy != SecurityPolicy::None {
+            error!("Server returned a null session nonce");
+            return Err(Error::new(
+                StatusCode::BadNonceInvalid,
+                "Server returned a null session nonce",
+            ));
+        }
+        self.session_nonce.store(Arc::new(nonce.clone()));
+        Ok(())
+    }
+
+    /// The last server nonce of the session, to use in the next ActivateSession.
+    pub(crate) fn session_nonce(&self) -> ByteString {
+        self.session_nonce.load().as_ref().clone()
+    }
+
+    /// Forget the session nonce, when the session is abandoned for a new one.
+    pub(crate) fn clear_session_nonce(&self) {
+        self.session_nonce.store(Arc::new(ByteString::null()));
     }
 
     pub(crate) fn security_policy(&self) -> SecurityPolicy {
@@ -169,6 +198,7 @@ impl AsyncSecureChannel {
             request_send: Default::default(),
             channel_lifetime,
             encoding_context,
+            session_nonce: ArcSwap::from_pointee(ByteString::null()),
         }
     }
 

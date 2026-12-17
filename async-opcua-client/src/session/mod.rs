@@ -288,6 +288,7 @@ impl Session {
         // Clear the old token before moving to the new ID, so no request header pairs the new ID
         // with the old session's token. See `RequestHeaderBuilder::new_from_session`.
         self.channel.set_auth_token(NodeId::null());
+        self.channel.clear_session_nonce();
         self.internal_session_id.store(
             NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             Ordering::Release,

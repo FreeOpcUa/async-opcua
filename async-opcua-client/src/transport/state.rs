@@ -135,7 +135,7 @@ impl SecureChannelState {
 
         let (security_mode, security_policy, client_nonce) = {
             let mut secure_channel = trace_write_lock!(self.secure_channel);
-            secure_channel.begin_diffie_hellman_exchange();
+            secure_channel.begin_key_exchange();
             (
                 secure_channel.security_mode(),
                 secure_channel.security_policy(),

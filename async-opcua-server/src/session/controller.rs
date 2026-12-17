@@ -840,7 +840,7 @@ impl SessionController {
             .validate_secure_channel_nonce_length(&request.client_nonce)?;
         self.channel
             .set_remote_nonce_from_byte_string(&request.client_nonce)?;
-        self.channel.begin_diffie_hellman_exchange();
+        self.channel.begin_key_exchange();
 
         let security_policy = self.channel.security_policy();
         if security_policy != SecurityPolicy::None

@@ -218,17 +218,17 @@ impl SecurityPolicy {
         call_with_policy!(self, |T| { T::uses_legacy_sequence_numbers() })
     }
 
-    /// Begin a Diffie-Hellman key exchange.
+    /// Begin a key exchange.
     /// The returned exchange object will provide a local nonce that should
     /// be sent to the other party in the secure channel negotiation.
     /// Once open request/response messages have been exchanged, call
     /// `derive_keys` on the exchange object with the remote nonce
     /// received from the other party to derive the shared AES keys.
-    pub fn begin_diffie_hellman_exchange(
+    pub fn begin_key_exchange(
         &self,
         role: SecureChannelRole,
-    ) -> Box<dyn crate::aes::diffie_hellman::DiffieHellmanExchange> {
-        call_with_policy!(self, |T| { T::begin_diffie_hellman_exchange(role) })
+    ) -> Box<dyn crate::aes::key_exchange::KeyExchange> {
+        call_with_policy!(self, |T| { T::begin_key_exchange(role) })
     }
 
     /// Produce a signature of the data using an asymmetric key. Stores the signature in the supplied

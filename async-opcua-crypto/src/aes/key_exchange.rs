@@ -1,36 +1,34 @@
-//! Generic wrapper for a dyn-compatible diffie-hellman implementation.
+//! Generic wrapper for a dyn-compatible key exchange implementation.
 //!
-//! DH is the algorithm OPC-UA uses to exchange symmetric keys, and it differs
-//! greatly between the classic RSA-based security policies and the newer
-//! ECC based algorithms, hence this abstraction that allows us to
-//! swap them out in the secure channel without leaking the actual security
-//! policy in use.
+//! All OPC-UA security policies involves a symmetric key exchange.
+//!
+//! For legacy RSA policies this uses asymmetric encryption to exchange keys,
+//! while for newer ECC and RSADH-based policies it uses Diffie Hellman.
 
 use opcua_types::{Error, StatusCode};
 
 use crate::AesDerivedKeys;
 
 /// A pair of keys for use in symmetric encryption,
-/// returned from a Diffie-Hellman exchange,
-/// see [DiffieHellmanExchange].
-pub struct AesKeyPair {
+/// returned from a key exchange,
+/// see [KeyExchange].
+pub struct SymmetricKeyPair {
     /// The local keys, used for encrypting outgoing messages.
     pub local: AesDerivedKeys,
     /// The remote keys, used for decrypting incomming messages.
     pub remote: AesDerivedKeys,
 }
 
-/// Trait for performing a Diffie-Hellman key exchange to derive AES keys.
-pub trait DiffieHellmanExchange: Send + Sync {
+/// Trait for performing an OPC-UA key exchange to derive symmetric keys.
+pub trait KeyExchange: Send + Sync {
     /// Get the local nonce (public key or random bytes) to send to the other party.
     fn get_local_nonce(&self) -> Vec<u8>;
 
     /// For testing, set the local nonce to a specific value.
-    /// This is not supported for ECC.
     fn set_local_nonce(&mut self, local_nonce: &[u8]);
 
-    /// Derive the AES keypair from the remote nonce (public key or random bytes).
-    fn derive_keypair(&self, remote_nonce: &[u8]) -> Result<AesKeyPair, Error>;
+    /// Derive the symmetric keypair from the remote nonce (public key or random bytes).
+    fn derive_keypair(&self, remote_nonce: &[u8]) -> Result<SymmetricKeyPair, Error>;
 }
 
 mod rsa {
@@ -44,12 +42,12 @@ mod rsa {
         random, AesDerivedKeys, AesKey,
     };
 
-    pub(crate) struct RsaDiffieHellman<T: RsaSecurityPolicy> {
+    pub(crate) struct RsaEncryptedKeyExchange<T: RsaSecurityPolicy> {
         _marker: std::marker::PhantomData<fn() -> T>,
         local_nonce: Vec<u8>,
     }
 
-    impl<T: RsaSecurityPolicy> RsaDiffieHellman<T> {
+    impl<T: RsaSecurityPolicy> RsaEncryptedKeyExchange<T> {
         pub(crate) fn new() -> Self {
             let mut nonce = vec![0u8; T::NONCE_LENGTH];
             random::bytes(&mut nonce);
@@ -79,7 +77,7 @@ mod rsa {
         }
     }
 
-    impl<T: RsaSecurityPolicy + 'static> super::DiffieHellmanExchange for RsaDiffieHellman<T> {
+    impl<T: RsaSecurityPolicy + 'static> super::KeyExchange for RsaEncryptedKeyExchange<T> {
         fn get_local_nonce(&self) -> Vec<u8> {
             self.local_nonce.clone()
         }
@@ -88,10 +86,10 @@ mod rsa {
             self.local_nonce = local_nonce.to_vec();
         }
 
-        fn derive_keypair(&self, remote_nonce: &[u8]) -> Result<super::AesKeyPair, Error> {
+        fn derive_keypair(&self, remote_nonce: &[u8]) -> Result<super::SymmetricKeyPair, Error> {
             let local_keys = self.derive_channel_keys(remote_nonce, &self.local_nonce);
             let remote_keys = self.derive_channel_keys(&self.local_nonce, remote_nonce);
-            Ok(super::AesKeyPair {
+            Ok(super::SymmetricKeyPair {
                 local: local_keys,
                 remote: remote_keys,
             })
@@ -101,8 +99,8 @@ mod rsa {
     #[cfg(test)]
     mod tests {
         use crate::{
-            aes::diffie_hellman::RsaDiffieHellman, policy::rsa::Basic128Rsa15, AesDerivedKeys,
-            DiffieHellmanExchange, SecureChannelRole, SecurityPolicy,
+            aes::key_exchange::RsaEncryptedKeyExchange, policy::rsa::Basic128Rsa15, AesDerivedKeys,
+            KeyExchange, SecureChannelRole, SecurityPolicy,
         };
 
         #[test]
@@ -118,7 +116,7 @@ mod rsa {
                 policy: SecurityPolicy,
                 remote_nonce: &[u8],
             ) -> AesDerivedKeys {
-                let exchange = policy.begin_diffie_hellman_exchange(SecureChannelRole::Client);
+                let exchange = policy.begin_key_exchange(SecureChannelRole::Client);
                 exchange.derive_keypair(remote_nonce).unwrap().local
             }
 
@@ -207,7 +205,7 @@ mod rsa {
                 0x0e, 0xf2,
             ];
 
-            let mut exchange = RsaDiffieHellman::<Basic128Rsa15>::new();
+            let mut exchange = RsaEncryptedKeyExchange::<Basic128Rsa15>::new();
             exchange.local_nonce = local_nonce.clone();
 
             let keypair = exchange.derive_keypair(&remote_nonce).unwrap();
@@ -234,30 +232,30 @@ mod rsa {
     }
 }
 
-pub(crate) use rsa::RsaDiffieHellman;
+pub(crate) use rsa::RsaEncryptedKeyExchange;
 
-/// Diffie-Hellman exchange wrapper for the "None" security mode.
+/// Key exchange wrapper for the "None" security mode.
 /// This is effectively a no-op, and will fail if the caller attempts
 /// to derive keys.
-pub(crate) struct NoneDiffieHellman;
+pub(crate) struct NoneKeyExchange;
 
-impl NoneDiffieHellman {
+impl NoneKeyExchange {
     pub(crate) fn new() -> Self {
         Self
     }
 }
 
-impl DiffieHellmanExchange for NoneDiffieHellman {
+impl KeyExchange for NoneKeyExchange {
     fn get_local_nonce(&self) -> Vec<u8> {
         Vec::new()
     }
 
     fn set_local_nonce(&mut self, _local_nonce: &[u8]) {}
 
-    fn derive_keypair(&self, _remote_nonce: &[u8]) -> Result<AesKeyPair, Error> {
+    fn derive_keypair(&self, _remote_nonce: &[u8]) -> Result<SymmetricKeyPair, Error> {
         Err(Error::new(
             StatusCode::BadSecurityChecksFailed,
-            "Diffie-Hellman exchange not supported for None security policy",
+            "Key exchange not supported for None security policy",
         ))
     }
 }

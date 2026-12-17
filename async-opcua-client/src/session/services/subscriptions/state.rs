@@ -43,12 +43,13 @@ impl SubscriptionState {
         min_publish_interval: Duration,
         publish_limits_watch_tx: tokio::sync::watch::Sender<PublishLimits>,
     ) -> Self {
+        let now = Instant::now();
         Self {
             acknowledgements: Vec::new(),
             heard_sequence_numbers: HashMap::new(),
             delivered_sequence_numbers: HashMap::new(),
             keep_alive_timeout: None,
-            last_publish: Instant::now() - min_publish_interval,
+            last_publish: now.checked_sub(min_publish_interval).unwrap_or(now),
             min_publish_interval,
             publish_limits_watch_tx,
             subscriptions: HashMap::new(),

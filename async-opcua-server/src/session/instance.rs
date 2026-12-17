@@ -138,9 +138,10 @@ impl Session {
 
     /// Check whether this session has timed out and return the appropriate error if it has.
     pub(crate) fn validate_timed_out(&self) -> Result<(), StatusCode> {
-        let elapsed = Instant::now() - **self.last_service_request.load();
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(**self.last_service_request.load());
 
-        self.last_service_request.store(Arc::new(Instant::now()));
+        self.last_service_request.store(Arc::new(now));
 
         if self.session_timeout < elapsed {
             // This will eventually be collected by the timeout monitor.

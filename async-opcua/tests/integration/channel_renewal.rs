@@ -5,8 +5,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use futures::{FutureExt, StreamExt};
 use opcua::{
-    client::IdentityToken,
+    client::{IdentityToken, SessionPollResult},
     crypto::SecurityPolicy,
     types::{AttributeId, MessageSecurityMode, TimestampsToReturn, VariableId},
 };
@@ -66,6 +67,83 @@ async fn requests_keep_working_across_several_token_renewals() {
         assert!(reader.unwrap() > 0);
     }
 
+    assert!(
+        !running.is_finished(),
+        "the session's event loop ended, so the channel was lost"
+    );
+    let _ = session.disconnect().await;
+}
+
+/// A request whose future is dropped while it renews the token must not leave the channel with
+/// mismatched keys (issue #296). The renewal stays in flight after the drop, and the next request
+/// must wait for it rather than start another: a second renewal replaced the client nonce, the
+/// transport then derived keys for the first answer from the second nonce, and the server
+/// rejected the next message and closed the channel.
+#[tokio::test]
+async fn dropping_a_request_during_token_renewal_keeps_the_channel() {
+    let lifetime_ms = 1_000;
+    let test_id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let server = test_server().max_secure_channel_token_lifetime_ms(lifetime_ms);
+    let client = default_client(test_id, true).channel_lifetime(lifetime_ms);
+    let mut tester = Tester::new_custom_client(server, client).await;
+    let (session, event_loop) = tester
+        .connect(
+            SecurityPolicy::Basic256Sha256,
+            MessageSecurityMode::SignAndEncrypt,
+            IdentityToken::Anonymous,
+        )
+        .await
+        .unwrap();
+    let (reconnects_tx, mut reconnects) = tokio::sync::mpsc::unbounded_channel();
+    let running = tokio::spawn(async move {
+        let mut stream = std::pin::pin!(event_loop.enter());
+        while let Some(Ok(activity)) = stream.next().await {
+            if let SessionPollResult::Reconnected(mode) = activity {
+                let _ = reconnects_tx.send(mode);
+            }
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), reconnects.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let node = read_value_id(
+        AttributeId::Value,
+        VariableId::Server_ServerStatus_CurrentTime,
+    );
+    let read = || {
+        session.read(
+            std::slice::from_ref(&node),
+            TimestampsToReturn::Neither,
+            0.0,
+        )
+    };
+
+    // Past 75 % of the token's lifetime, so the next request renews it.
+    tokio::time::sleep(Duration::from_millis(u64::from(lifetime_ms) * 4 / 5)).await;
+
+    // Poll a read once: it starts the renewal and queues the request, then waits for the
+    // answer. Dropping it there is what a timeout around the request would do.
+    assert!(
+        read().now_or_never().is_none(),
+        "the read finished in a single poll, so it never waited on the renewal"
+    );
+
+    // Keep reading across a couple more renewals.
+    let until = Instant::now() + Duration::from_millis(u64::from(lifetime_ms) * 3);
+    let mut reads = 0;
+    while Instant::now() < until {
+        read()
+            .await
+            .unwrap_or_else(|e| panic!("read {reads} failed: {e}"));
+        reads += 1;
+    }
+
+    assert!(
+        reconnects.try_recv().is_err(),
+        "the session reconnected, so the channel was lost"
+    );
     assert!(
         !running.is_finished(),
         "the session's event loop ended, so the channel was lost"

@@ -1,15 +1,25 @@
 //! What a caller sees from a session when the event loop stops running.
 
-use std::{sync::atomic::Ordering, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{atomic::Ordering, Arc, Mutex},
+    time::Duration,
+};
 
+use futures::StreamExt;
 use opcua::{
-    client::IdentityToken,
+    client::{IdentityToken, SessionConnectMode, SessionPollResult},
     crypto::SecurityPolicy,
     types::{MessageSecurityMode, NodeId, StatusCode, UserTokenPolicy},
 };
-use tokio::net::TcpListener;
+use tokio::{
+    net::{TcpListener, TcpStream},
+    task::AbortHandle,
+};
 
-use crate::utils::{default_client, hostname, test_server, Tester, TEST_COUNTER};
+use crate::utils::{
+    client_user_token, default_client, hostname, test_server, Tester, TEST_COUNTER,
+};
 
 /// Bind to get a free port, then let go of it, so nothing is listening there.
 async fn closed_port() -> u16 {
@@ -109,4 +119,155 @@ async fn disconnect_returns_close_session_error_and_stops_the_driver() {
     })
     .await
     .expect("disconnect must stop the driver even when CloseSession is rejected");
+}
+
+/// A TCP proxy in front of the server, so a test can cut the connection the way a network
+/// failure would, without the client or server closing anything first.
+struct Proxy {
+    port: u16,
+    connections: Arc<Mutex<Vec<AbortHandle>>>,
+    accept: AbortHandle,
+}
+
+impl Proxy {
+    async fn start(target: SocketAddr) -> Self {
+        let listener = TcpListener::bind(format!("{}:0", hostname()))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections: Arc<Mutex<Vec<AbortHandle>>> = Arc::default();
+        let conns = connections.clone();
+        let accept = tokio::spawn(async move {
+            loop {
+                let (mut inbound, _) = listener.accept().await.unwrap();
+                let task = tokio::spawn(async move {
+                    let mut outbound = TcpStream::connect(target).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                });
+                conns.lock().unwrap().push(task.abort_handle());
+            }
+        })
+        .abort_handle();
+        Self {
+            port,
+            connections,
+            accept,
+        }
+    }
+
+    /// Drop every connection made so far. New connections are still accepted.
+    fn cut(&self) {
+        for conn in self.connections.lock().unwrap().drain(..) {
+            conn.abort();
+        }
+    }
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        self.accept.abort();
+        self.cut();
+    }
+}
+
+/// Connect through a proxy, cut the connection, and return how the event loop reconnected.
+async fn reconnect_after_connection_loss(
+    security_policy: SecurityPolicy,
+    security_mode: MessageSecurityMode,
+    identity_token: IdentityToken,
+) -> SessionConnectMode {
+    let mut tester = Tester::new(test_server(), false).await;
+    let proxy = Proxy::start(tester.addr).await;
+
+    let mut endpoint = tester
+        .client
+        .get_server_endpoints_from_url(tester.endpoint())
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| {
+            e.security_mode == security_mode
+                && e.security_policy_uri.as_ref() == security_policy.to_uri()
+        })
+        .unwrap();
+    endpoint.endpoint_url = format!("opc.tcp://{}:{}/", hostname(), proxy.port).into();
+
+    let (session, event_loop) = tester
+        .client
+        .connect_to_endpoint_directly(endpoint, identity_token)
+        .unwrap();
+    let (modes_tx, mut modes) = tokio::sync::mpsc::unbounded_channel();
+    let event_loop = tokio::spawn(async move {
+        let mut stream = std::pin::pin!(event_loop.enter());
+        while let Some(Ok(activity)) = stream.next().await {
+            if let SessionPollResult::Reconnected(mode) = activity {
+                let _ = modes_tx.send(mode);
+            }
+        }
+    });
+    let first = tokio::time::timeout(Duration::from_secs(10), modes.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let SessionConnectMode::NewSession(session_id) = first else {
+        panic!("expected a new session on first connect, got {first:?}");
+    };
+
+    proxy.cut();
+
+    let mode = tokio::time::timeout(Duration::from_secs(10), modes.recv())
+        .await
+        .expect("never reconnected")
+        .unwrap();
+    if let SessionConnectMode::ReactivatedSession(id) = &mode {
+        assert_eq!(id, &session_id);
+    }
+    let _ = session.disconnect().await;
+    event_loop.abort();
+    mode
+}
+
+#[tokio::test]
+async fn unsecured_session_is_reactivated_after_connection_loss() {
+    let mode = reconnect_after_connection_loss(
+        SecurityPolicy::None,
+        MessageSecurityMode::None,
+        client_user_token(),
+    )
+    .await;
+    assert!(
+        matches!(mode, SessionConnectMode::ReactivatedSession(_)),
+        "got {mode:?}"
+    );
+}
+
+/// The ActivateSession that moves the session to the new channel must be signed with the
+/// session's last server nonce, not the nonce of the new channel (issue #297).
+#[tokio::test]
+async fn secured_session_is_reactivated_after_connection_loss() {
+    let mode = reconnect_after_connection_loss(
+        SecurityPolicy::Aes256Sha256RsaPss,
+        MessageSecurityMode::SignAndEncrypt,
+        IdentityToken::Anonymous,
+    )
+    .await;
+    assert!(
+        matches!(mode, SessionConnectMode::ReactivatedSession(_)),
+        "got {mode:?}"
+    );
+}
+
+/// As above, and the password is encrypted with the session nonce too.
+#[tokio::test]
+async fn secured_user_name_session_is_reactivated_after_connection_loss() {
+    let mode = reconnect_after_connection_loss(
+        SecurityPolicy::Aes256Sha256RsaPss,
+        MessageSecurityMode::SignAndEncrypt,
+        client_user_token(),
+    )
+    .await;
+    assert!(
+        matches!(mode, SessionConnectMode::ReactivatedSession(_)),
+        "got {mode:?}"
+    );
 }

@@ -606,11 +606,11 @@ impl ActivateSession {
         self,
         channel: &AsyncSecureChannel,
     ) -> Result<ActivateSessionRequest, Error> {
-        let (remote_cert, remote_nonce, security_policy, message_security_mode) = {
+        let remote_nonce = channel.session_nonce();
+        let (remote_cert, security_policy, message_security_mode) = {
             let secure_channel = trace_read_lock!(channel.secure_channel);
             (
                 secure_channel.remote_cert(),
-                secure_channel.remote_nonce_as_byte_string(),
                 secure_channel.security_policy(),
                 secure_channel.security_mode(),
             )
@@ -649,7 +649,7 @@ impl ActivateSession {
                     error!("Cannot sign server certificate because server nonce is empty");
                     return Err(Error::new(
                         StatusCode::BadUnexpectedError,
-                        "Cannot sign request, empty remote nonce",
+                        "Cannot sign request, empty session nonce",
                     ));
                 }
 

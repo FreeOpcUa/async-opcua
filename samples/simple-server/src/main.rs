@@ -133,7 +133,7 @@ fn add_example_variables(
         manager
             .inner()
             .add_read_callback(v4_node.clone(), move |_, _, _| {
-                let elapsed = (Instant::now() - start_time).as_millis();
+                let elapsed = start_time.elapsed().as_millis();
                 let moment = (elapsed % 10_000) as f64 / 10_000.0;
                 Ok(DataValue::new_now(
                     (2.0 * std::f64::consts::PI * moment).sin(),

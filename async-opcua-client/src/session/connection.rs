@@ -4,7 +4,7 @@ use opcua_core::{comms::url::is_opc_ua_binary_url, config::Config, sync::RwLock}
 use opcua_crypto::{CertificateStore, SecurityPolicy};
 use opcua_types::{
     ContextOwned, EndpointDescription, Error, MessageSecurityMode, NamespaceMap, NodeId,
-    StatusCode, TypeLoader, UserTokenType,
+    StatusCode, TypeLoader,
 };
 use tokio::net::TcpListener;
 
@@ -16,7 +16,9 @@ use crate::{
     AsyncSecureChannel, ClientConfig, IdentityToken,
 };
 
-use super::{Client, EndpointInfo, Session, SessionEventLoop};
+use super::{
+    client::endpoint_supports_token_type, Client, EndpointInfo, Session, SessionEventLoop,
+};
 
 struct SessionBuilderInner {
     session_id: Option<NodeId>,
@@ -185,27 +187,7 @@ impl<'a, T, R, C> SessionBuilder<'a, T, R, C> {
     }
 
     fn endpoint_supports_token(&self, endpoint: &EndpointDescription) -> bool {
-        match &self.inner.user_identity_token {
-            IdentityToken::Anonymous => {
-                endpoint.user_identity_tokens.is_none()
-                    || endpoint
-                        .user_identity_tokens
-                        .as_ref()
-                        .is_some_and(|e| e.iter().any(|p| p.token_type == UserTokenType::Anonymous))
-            }
-            IdentityToken::UserName(_, _) => endpoint
-                .user_identity_tokens
-                .as_ref()
-                .is_some_and(|e| e.iter().any(|p| p.token_type == UserTokenType::UserName)),
-            IdentityToken::X509(_, _) => endpoint
-                .user_identity_tokens
-                .as_ref()
-                .is_some_and(|e| e.iter().any(|p| p.token_type == UserTokenType::Certificate)),
-            IdentityToken::IssuedToken(_) => endpoint
-                .user_identity_tokens
-                .as_ref()
-                .is_some_and(|e| e.iter().any(|p| p.token_type == UserTokenType::IssuedToken)),
-        }
+        endpoint_supports_token_type(endpoint, self.inner.user_identity_token.token_type())
     }
 
     /// Set the connection source to use. This is used to create the transport
@@ -226,6 +208,9 @@ impl<'a, T, R, C> SessionBuilder<'a, T, R, C> {
 
 impl<'a, C> SessionBuilder<'a, (), Vec<EndpointDescription>, C> {
     /// Connect to an endpoint matching the given endpoint description.
+    ///
+    /// The matched endpoint must also accept the configured user identity token type,
+    /// so call [`SessionBuilder::user_identity_token`] _before_ this method.
     pub fn connect_to_matching_endpoint(
         self,
         endpoint: impl Into<EndpointDescription>,
@@ -242,11 +227,14 @@ impl<'a, C> SessionBuilder<'a, (), Vec<EndpointDescription>, C> {
                     ),
                 )
             })?;
+
+        let token_type = self.inner.user_identity_token.token_type();
         let server_endpoint = Client::find_matching_endpoint(
             &self.endpoints,
             endpoint.endpoint_url.as_ref(),
             security_policy,
             endpoint.security_mode,
+            Some(token_type),
         )
         .ok_or(Error::new(
             StatusCode::BadTcpEndpointUrlInvalid,

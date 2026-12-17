@@ -26,7 +26,7 @@ use opcua_types::{
     ApplicationDescription, ContextOwned, DecodingOptions, EndpointDescription, Error,
     FindServersOnNetworkRequest, FindServersOnNetworkResponse, FindServersRequest,
     GetEndpointsRequest, MessageSecurityMode, NamespaceMap, RegisterServerRequest,
-    RegisteredServer, StatusCode, UAString,
+    RegisteredServer, StatusCode, UAString, UserTokenType,
 };
 
 use super::{
@@ -178,10 +178,12 @@ impl Client {
         // Get the server endpoints
         let server_url = endpoint.endpoint_url.as_ref();
 
+        // Note: the identity token must be set before matching, since the matching
+        // endpoint must support the token type.
         self.session_builder()
             .with_endpoints(self.get_server_endpoints_from_url(server_url).await?)
-            .connect_to_matching_endpoint(endpoint)?
             .user_identity_token(user_identity_token)
+            .connect_to_matching_endpoint(endpoint)?
             .build(self.certificate_store.clone())
     }
 
@@ -625,6 +627,7 @@ impl Client {
     /// * `endpoint_url` - Given endpoint URL.
     /// * `security_policy` - Required security policy.
     /// * `security_mode` - Required security mode.
+    /// * `user_token_type` - Optional user token type that must be supported by the given endpoint.
     ///
     /// # Returns
     ///
@@ -635,6 +638,7 @@ impl Client {
         endpoint_url: &str,
         security_policy: SecurityPolicy,
         security_mode: MessageSecurityMode,
+        user_token_type: Option<UserTokenType>,
     ) -> Option<EndpointDescription> {
         if security_policy == SecurityPolicy::Unknown {
             return None;
@@ -647,6 +651,7 @@ impl Client {
                 security_mode == e.security_mode
                     && security_policy == SecurityPolicy::from_uri(e.security_policy_uri.as_ref())
                     && url_matches_except_host(endpoint_url, e.endpoint_url.as_ref())
+                    && user_token_type.is_none_or(|t| endpoint_supports_token_type(e, t))
             })
             .cloned()?;
 
@@ -797,5 +802,88 @@ impl Client {
     /// Get the certificate store.
     pub fn certificate_store(&self) -> &Arc<CertificateStore> {
         &self.certificate_store
+    }
+}
+
+/// Check whether `endpoint` accepts user identity tokens of type `token_type`.
+///
+/// If the endpoint doesn't list any policies at all, we assume it accepts anonymous only.
+pub(crate) fn endpoint_supports_token_type(
+    endpoint: &EndpointDescription,
+    token_type: UserTokenType,
+) -> bool {
+    match &endpoint.user_identity_tokens {
+        None => token_type == UserTokenType::Anonymous,
+        Some(policies) => policies.iter().any(|p| p.token_type == token_type),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use opcua_crypto::SecurityPolicy;
+    use opcua_types::{EndpointDescription, MessageSecurityMode, UserTokenPolicy, UserTokenType};
+
+    use super::Client;
+
+    fn endpoint(port: u16, tokens: Option<Vec<UserTokenPolicy>>) -> EndpointDescription {
+        EndpointDescription::from((
+            format!("opc.tcp://server:{port}/").as_str(),
+            SecurityPolicy::None.to_uri(),
+            MessageSecurityMode::None,
+            tokens,
+        ))
+    }
+
+    fn user_name_policy() -> UserTokenPolicy {
+        UserTokenPolicy {
+            token_type: UserTokenType::UserName,
+            ..Default::default()
+        }
+    }
+
+    fn find(endpoints: &[EndpointDescription], token: Option<UserTokenType>) -> Option<String> {
+        Client::find_matching_endpoint(
+            endpoints,
+            "opc.tcp://localhost:4840/",
+            SecurityPolicy::None,
+            MessageSecurityMode::None,
+            token,
+        )
+        .map(|e| e.endpoint_url.as_ref().to_owned())
+    }
+
+    #[test]
+    fn picks_the_endpoint_that_supports_the_token_type() {
+        let endpoints = [
+            endpoint(1, Some(vec![UserTokenPolicy::anonymous()])),
+            endpoint(2, Some(vec![user_name_policy()])),
+        ];
+        assert_eq!(
+            find(&endpoints, Some(UserTokenType::Anonymous)).as_deref(),
+            Some("opc.tcp://localhost:1/")
+        );
+        assert_eq!(
+            find(&endpoints, Some(UserTokenType::UserName)).as_deref(),
+            Some("opc.tcp://localhost:2/")
+        );
+        assert_eq!(find(&endpoints, Some(UserTokenType::Certificate)), None);
+        // No token type given, the first match wins.
+        assert_eq!(
+            find(&endpoints, None).as_deref(),
+            Some("opc.tcp://localhost:1/")
+        );
+    }
+
+    #[test]
+    fn endpoint_without_token_policies_only_supports_anonymous() {
+        let endpoints = [endpoint(1, None)];
+        assert_eq!(
+            find(&endpoints, Some(UserTokenType::Anonymous)).as_deref(),
+            Some("opc.tcp://localhost:1/")
+        );
+        assert_eq!(find(&endpoints, Some(UserTokenType::UserName)), None);
+
+        let endpoints = [endpoint(1, Some(vec![]))];
+        assert_eq!(find(&endpoints, Some(UserTokenType::Anonymous)), None);
     }
 }

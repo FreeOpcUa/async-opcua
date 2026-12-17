@@ -1,6 +1,9 @@
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use opcua_core::config::{Config, ConfigError};
+use opcua_crypto::{
+    ApplicationCertificateKind, CertificateStore, CertificateValidator, PrivateKey, X509,
+};
 use tracing::error;
 
 use super::{Client, ClientConfig, ClientEndpoint, ClientUserToken, ANONYMOUS_USER_TOKEN_ID};
@@ -9,6 +12,10 @@ use super::{Client, ClientConfig, ClientEndpoint, ClientUserToken, ANONYMOUS_USE
 /// Client builder.
 pub struct ClientBuilder {
     config: ClientConfig,
+    /// In-memory application certificate and private key, not part of the serializable config.
+    application_certificate: Option<(X509, PrivateKey)>,
+    /// Custom server certificate validator, not part of the serializable config.
+    certificate_validator: Option<Arc<dyn CertificateValidator>>,
 }
 
 impl ClientBuilder {
@@ -21,6 +28,7 @@ impl ClientBuilder {
     pub fn from_config(path: impl Into<PathBuf>) -> Result<ClientBuilder, ConfigError> {
         Ok(ClientBuilder {
             config: ClientConfig::load(&path.into())?,
+            ..Default::default()
         })
     }
 
@@ -35,21 +43,43 @@ impl ClientBuilder {
             }
             Err(e)
         } else {
-            Ok(Client::new(self.config))
+            let Some((certificate, private_key)) = self.application_certificate else {
+                let store = Client::pki_certificate_store(&self.config, self.certificate_validator);
+                return Ok(Client::new_with_certificate_store(self.config, store));
+            };
+            let store = CertificateStore::new_in_memory(Client::certificate_store_config(
+                &self.config,
+                self.certificate_validator,
+            ));
+            store
+                .set_own_key_pair(ApplicationCertificateKind::RSA, certificate, private_key)
+                .map_err(|e| {
+                    let e = format!("Invalid application certificate: {e}");
+                    error!("{e}");
+                    vec![e]
+                })?;
+            Ok(Client::new_with_certificate_store(self.config, store))
         }
     }
 
     /// Get a reference to the internal [`ClientConfig`].
+    ///
+    /// This does not include the in-memory application certificate or the certificate validator.
     pub fn config(&self) -> &ClientConfig {
         &self.config
     }
 
     /// Get a mutable reference to the internal [`ClientConfig`].
+    ///
+    /// This does not include the in-memory application certificate or the certificate validator.
     pub fn config_mut(&mut self) -> &mut ClientConfig {
         &mut self.config
     }
 
     /// Yields a [`ClientConfig`] from the values set by the builder.
+    ///
+    /// The in-memory application certificate and the certificate validator are not part of the
+    /// config, and are dropped.
     pub fn into_config(self) -> ClientConfig {
         self.config
     }
@@ -81,6 +111,40 @@ impl ClientBuilder {
     /// directory.
     pub fn create_sample_keypair(mut self, create_sample_keypair: bool) -> Self {
         self.config.create_sample_keypair = create_sample_keypair;
+        self
+    }
+
+    /// Sets the application instance certificate and private key of the client, held in memory.
+    ///
+    /// The client then never reads or writes its own identity on disk, and no PKI directories are
+    /// created. `pki_dir`, `certificate_path`, `private_key_path`, `create_sample_keypair` and
+    /// `regenerate_unusable_keypair` are ignored. Unless a
+    /// [`certificate_validator`](Self::certificate_validator) is set, server certificates are
+    /// untrusted unless `trust_server_certs` is set, in which case they are accepted without
+    /// being stored.
+    ///
+    /// Building the client fails if the private key does not belong to the certificate.
+    ///
+    /// This is not part of [`ClientConfig`], so it is not carried by
+    /// [`into_config`](Self::into_config) or [`config_mut`](Self::config_mut).
+    pub fn application_certificate(mut self, certificate: X509, private_key: PrivateKey) -> Self {
+        self.application_certificate = Some((certificate, private_key));
+        self
+    }
+
+    /// Sets a validator that decides in code whether the certificate of a server is trusted,
+    /// instead of the `trusted` and `rejected` PKI directories.
+    ///
+    /// `trust_server_certs` and `verify_server_certs` are ignored when a validator is set, the
+    /// validator is responsible for any time, hostname and application URI checks. The key length
+    /// of the certificate is still checked against the security policy first. The validator is
+    /// also used to validate the server certificate before a user token is encrypted or signed
+    /// over an unsecured channel.
+    ///
+    /// This is not part of [`ClientConfig`], so it is not carried by
+    /// [`into_config`](Self::into_config) or [`config_mut`](Self::config_mut).
+    pub fn certificate_validator(mut self, validator: impl CertificateValidator + 'static) -> Self {
+        self.certificate_validator = Some(Arc::new(validator));
         self
     }
 

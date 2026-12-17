@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -18,7 +18,10 @@ use tracing::{debug, error, info, trace, warn};
 
 use opcua_types::status_code::StatusCode;
 
-use crate::PrivateKey;
+use crate::{
+    certificate_validator::{CertificateValidationContext, CertificateValidator},
+    PrivateKey,
+};
 
 use super::{
     security_policy::SecurityPolicy,
@@ -76,6 +79,16 @@ pub struct CertificatePath {
     pub private_key: PathBuf,
 }
 
+/// Shared handle to a [`CertificateValidator`], so that the config can stay `Debug` and `Clone`.
+#[derive(Clone)]
+struct ValidatorHandle(Arc<dyn CertificateValidator>);
+
+impl std::fmt::Debug for ValidatorHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CertificateValidator")
+    }
+}
+
 /// Configuration for the certificate store.
 #[derive(Debug, Clone)]
 pub struct CertificateStoreConfig {
@@ -88,6 +101,7 @@ pub struct CertificateStoreConfig {
 
     max_trusted: Option<usize>,
     own_certificates: HashMap<ApplicationCertificateKind, CertificatePath>,
+    validator: Option<ValidatorHandle>,
 }
 
 impl CertificateStoreConfig {
@@ -132,6 +146,19 @@ impl CertificateStoreConfig {
         self
     }
 
+    /// Decide in code whether the certificate of a remote peer is trusted, instead of through
+    /// the `trusted` and `rejected` directories.
+    ///
+    /// With a validator, the validator alone decides trust and any time, hostname and
+    /// application URI checks: the `verify`, `check_time` and `trust_unknown` options are not
+    /// applied, and nothing is read from or written to the trusted and rejected directories.
+    /// The key length of the certificate is still checked against the security policy first.
+    /// See [`CertificateValidator`].
+    pub fn certificate_validator(mut self, validator: Arc<dyn CertificateValidator>) -> Self {
+        self.validator = Some(ValidatorHandle(validator));
+        self
+    }
+
     /// Location of application certificate relative to the PKI directory.
     pub fn certificate_path(
         mut self,
@@ -167,6 +194,7 @@ impl Default for CertificateStoreConfig {
             )]
             .into_iter()
             .collect(),
+            validator: None,
         }
     }
 }
@@ -195,8 +223,8 @@ enum KeyPairCheck {
 
 /// Certificate store managing application and peer certificates.
 pub struct CertificateStore {
-    /// Path to the certificate store root.
-    pub(crate) pki_path: PathBuf,
+    /// Path to the certificate store root. `None` for a store that touches no file system.
+    pub(crate) pki_path: Option<PathBuf>,
     /// Configuration object.
     config: CertificateStoreConfig,
     /// Whether the rejected folder was recently found to be full.
@@ -216,12 +244,63 @@ impl CertificateStore {
             warn!("Certificate store configured with trust_unknown: true. This is generally unsafe to use in production.")
         }
         Self {
-            pki_path: pki_path.to_owned(),
+            pki_path: Some(pki_path.to_owned()),
             config,
             rejected_capacity: FolderCapacity::default(),
             trusted_capacity: FolderCapacity::default(),
             own_key_pairs: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Create a certificate store with no PKI root, which never reads or writes any file.
+    ///
+    /// The application key pairs must be supplied with
+    /// [`CertificateStore::set_own_key_pair`], and any configured certificate paths are
+    /// ignored. Without a validator in the config, no certificate is trusted unless
+    /// `trust_unknown` is set, in which case certificates are accepted without being stored.
+    /// Certificates are never written to a rejected or trusted folder, and no key pair is
+    /// ever generated.
+    pub fn new_in_memory(mut config: CertificateStoreConfig) -> Self {
+        config.own_certificates.clear();
+        if config.trust_unknown {
+            warn!("Certificate store configured with trust_unknown: true. This is generally unsafe to use in production.")
+        }
+        Self {
+            pki_path: None,
+            config,
+            rejected_capacity: FolderCapacity::default(),
+            trusted_capacity: FolderCapacity::default(),
+            own_key_pairs: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Set the application certificate and private key of the given kind from memory.
+    ///
+    /// The pair is returned by [`CertificateStore::read_own_key_pair`] without reading any
+    /// file. On a store with a PKI root, [`CertificateStore::reload`] and
+    /// [`CertificateStore::ensure_key_pair`] replace it with the pair on disk if paths are
+    /// configured for the kind.
+    ///
+    /// Fails if the private key does not belong to the certificate.
+    pub fn set_own_key_pair(
+        &self,
+        kind: ApplicationCertificateKind,
+        certificate: X509,
+        private_key: PrivateKey,
+    ) -> Result<(), String> {
+        match certificate.public_key() {
+            Ok(public_key) if public_key.value == private_key.to_public_key().value => {}
+            Ok(_) => {
+                return Err("the private key does not belong to the certificate".to_owned());
+            }
+            Err(e) => {
+                return Err(format!(
+                    "cannot read the public key of the certificate: {e}"
+                ));
+            }
+        }
+        self.set_cached_key_pair(kind, &(certificate, private_key));
+        Ok(())
     }
 
     fn cached_key_pair(&self, kind: ApplicationCertificateKind) -> Option<(X509, PrivateKey)> {
@@ -249,12 +328,17 @@ impl CertificateStore {
         &self,
         kind: ApplicationCertificateKind,
     ) -> Result<(PathBuf, PathBuf), String> {
+        let Some(pki_path) = &self.pki_path else {
+            return Err(format!(
+                "No PKI root, key pair for key kind {kind:?} can only be set from memory"
+            ));
+        };
         let Some(path) = self.config.own_certificates.get(&kind) else {
             return Err(format!("No configured certificate for key kind {kind:?}"));
         };
         Ok((
-            self.pki_path.join(&path.certificate),
-            self.pki_path.join(&path.private_key),
+            pki_path.join(&path.certificate),
+            pki_path.join(&path.private_key),
         ))
     }
 
@@ -281,9 +365,14 @@ impl CertificateStore {
     ///
     /// Use this after replacing the application certificate and/or private key on disk.
     /// If a key pair fails to load, the previously loaded key pair of that kind is kept,
-    /// and an error is returned after attempting to reload the rest.
+    /// and an error is returned after attempting to reload the rest. Key pairs set from
+    /// memory for a kind with no configured paths are left as they are, and this does
+    /// nothing on a store with no PKI root.
     pub fn reload(&self) -> Result<(), String> {
         let mut errors = Vec::new();
+        if self.pki_path.is_none() {
+            return Ok(());
+        }
         for kind in self.config.own_certificates.keys() {
             match self.load_key_pair(*kind) {
                 Ok(pair) => self.set_cached_key_pair(*kind, &pair),
@@ -305,7 +394,8 @@ impl CertificateStore {
 
     /// Get the application certificate and private key of the given kind.
     ///
-    /// These are loaded from disk the first time they are requested, and then cached.
+    /// These are loaded from disk the first time they are requested, and then cached, unless
+    /// they were set from memory with [`CertificateStore::set_own_key_pair`].
     /// Call [`CertificateStore::reload`] to pick up changes made on disk.
     pub fn read_own_key_pair(
         &self,
@@ -334,7 +424,10 @@ impl CertificateStore {
     /// regenerated instead, as is a pair where only one of the files exists.
     ///
     /// This always reads from disk, and updates the cached key pair used by
-    /// [`CertificateStore::read_own_key_pair`].
+    /// [`CertificateStore::read_own_key_pair`]. If there are no paths for the kind, because
+    /// the store has no PKI root or none are configured, the key pair set with
+    /// [`CertificateStore::set_own_key_pair`] is returned if there is one, and nothing is
+    /// ever generated or written.
     pub fn ensure_key_pair(
         &self,
         kind: ApplicationCertificateKind,
@@ -342,7 +435,10 @@ impl CertificateStore {
         overwrite: bool,
         application_uri: Option<&str>,
     ) -> Result<(X509, PrivateKey), String> {
-        let (cert_path, key_path) = self.own_key_pair_paths(kind)?;
+        let (cert_path, key_path) = match self.own_key_pair_paths(kind) {
+            Ok(paths) => paths,
+            Err(e) => return self.cached_key_pair(kind).ok_or(e),
+        };
         let can_regenerate = overwrite && data.is_some();
 
         if cert_path.exists() && key_path.exists() {
@@ -544,14 +640,14 @@ impl CertificateStore {
         Err(format!("Cannot read pkey from path {path:?}"))
     }
 
-    /// Get the path to the rejected certs dir
-    pub fn rejected_certs_dir(&self) -> PathBuf {
-        self.pki_path.join(REJECTED_CERTS_DIR)
+    /// Get the path to the rejected certs dir, or `None` if the store has no PKI root.
+    pub fn rejected_certs_dir(&self) -> Option<PathBuf> {
+        self.pki_path.as_ref().map(|p| p.join(REJECTED_CERTS_DIR))
     }
 
-    /// Get the path to the trusted certs dir
-    pub fn trusted_certs_dir(&self) -> PathBuf {
-        self.pki_path.join(TRUSTED_CERTS_DIR)
+    /// Get the path to the trusted certs dir, or `None` if the store has no PKI root.
+    pub fn trusted_certs_dir(&self) -> Option<PathBuf> {
+        self.pki_path.as_ref().map(|p| p.join(TRUSTED_CERTS_DIR))
     }
 
     /// Validates the certificate according to the strictness set in the CertificateStore itself.
@@ -571,7 +667,43 @@ impl CertificateStore {
         hostname: Option<&str>,
         application_uri: Option<&str>,
     ) -> Result<(), Error> {
+        self.validate_certificate(
+            cert,
+            &CertificateValidationContext::new(
+                security_policy,
+                crate::CertificateUsage::SecureChannel,
+            )
+            .with_hostname(hostname)
+            .with_application_uri(application_uri),
+        )
+    }
+
+    /// Validate a certificate in the given context.
+    ///
+    /// This is [`CertificateStore::validate_application_instance_cert`] with the use of the
+    /// certificate made explicit. The key length of the certificate is always checked
+    /// against the security policy first. If the config has a [`CertificateValidator`], it is
+    /// then the only thing that decides whether the certificate is trusted and valid. Otherwise
+    /// the trusted and rejected folders and the config options are used.
+    ///
+    /// # Errors
+    ///
+    /// A non `Good` status code indicates a failure in the cert or in some action required in
+    /// order to validate it.
+    pub fn validate_certificate(
+        &self,
+        cert: &X509,
+        context: &CertificateValidationContext<'_>,
+    ) -> Result<(), Error> {
+        let security_policy = context.security_policy;
+        let hostname = context.hostname;
+        let application_uri = context.application_uri;
         let cert_file_name = Self::cert_file_name(cert);
+
+        if let Some(validator) = &self.config.validator {
+            Self::check_key_length(cert, &cert_file_name, security_policy)?;
+            return validator.0.validate(cert, context);
+        }
 
         let stored = self.check_certificate_status(&cert_file_name)?;
 
@@ -585,45 +717,23 @@ impl CertificateStore {
                 "Certificate {} is unknown and untrusted, so the request will be rejected.",
                 cert_file_name
             );
-            let _ = self
-                .store_certificate(
-                    cert,
-                    &self.rejected_certs_dir(),
-                    self.config.max_rejected,
-                    &self.rejected_capacity,
-                )
-                .inspect_err(|e| warn!("Unable to store rejected certificate: {e}"));
+            if let Some(rejected_dir) = self.rejected_certs_dir() {
+                let _ = self
+                    .store_certificate(
+                        cert,
+                        &rejected_dir,
+                        self.config.max_rejected,
+                        &self.rejected_capacity,
+                    )
+                    .inspect_err(|e| warn!("Unable to store rejected certificate: {e}"));
+            }
             return Err(Error::new(
                 StatusCode::BadCertificateUntrusted,
                 format!("Certificate {} is unknown and untrusted", cert_file_name),
             ));
         }
 
-        // Check that the certificate is the right length for the security policy
-        match cert.key_length() {
-            Err(_) => {
-                error!("Cannot read key length from certificate {}", cert_file_name);
-                return Err(Error::new(
-                    StatusCode::BadSecurityChecksFailed,
-                    format!("Cannot read key length from certificate {}", cert_file_name),
-                ));
-            }
-            Ok(key_length) => {
-                if !security_policy.is_valid_keylength(key_length) {
-                    warn!(
-                        "Certificate {} has an invalid key length {} for the policy {}",
-                        cert_file_name, key_length, security_policy
-                    );
-                    return Err(Error::new(
-                        StatusCode::BadSecurityChecksFailed,
-                        format!(
-                            "Certificate {} has an invalid key length {} for the policy {}",
-                            cert_file_name, key_length, security_policy
-                        ),
-                    ));
-                }
-            }
-        }
+        Self::check_key_length(cert, &cert_file_name, security_policy)?;
 
         if self.config.verify {
             // Now inspect the cert not before / after values to ensure its validity
@@ -654,17 +764,50 @@ impl CertificateStore {
                 "Certificate {} is unknown but policy will store it into the trusted directory if there is space.",
                 cert_file_name
             );
-            let _ = self
-                .store_certificate(
-                    cert,
-                    &self.trusted_certs_dir(),
-                    self.config.max_trusted,
-                    &self.trusted_capacity,
-                )
-                .inspect_err(|e| warn!("Unable to store trusted certificate: {e}"));
+            if let Some(trusted_dir) = self.trusted_certs_dir() {
+                let _ = self
+                    .store_certificate(
+                        cert,
+                        &trusted_dir,
+                        self.config.max_trusted,
+                        &self.trusted_capacity,
+                    )
+                    .inspect_err(|e| warn!("Unable to store trusted certificate: {e}"));
+            }
         }
 
         Ok(())
+    }
+
+    /// Check that the certificate is the right length for the security policy.
+    fn check_key_length(
+        cert: &X509,
+        cert_file_name: &str,
+        security_policy: SecurityPolicy,
+    ) -> Result<(), Error> {
+        match cert.key_length() {
+            Err(_) => {
+                error!("Cannot read key length from certificate {}", cert_file_name);
+                Err(Error::new(
+                    StatusCode::BadSecurityChecksFailed,
+                    format!("Cannot read key length from certificate {}", cert_file_name),
+                ))
+            }
+            Ok(key_length) if !security_policy.is_valid_keylength(key_length) => {
+                warn!(
+                    "Certificate {} has an invalid key length {} for the policy {}",
+                    cert_file_name, key_length, security_policy
+                );
+                Err(Error::new(
+                    StatusCode::BadSecurityChecksFailed,
+                    format!(
+                        "Certificate {} has an invalid key length {} for the policy {}",
+                        cert_file_name, key_length, security_policy
+                    ),
+                ))
+            }
+            Ok(_) => Ok(()),
+        }
     }
 
     /// Ensures that the cert provided is the same as the one specified by a path. This is a
@@ -689,9 +832,14 @@ impl CertificateStore {
     }
 
     /// Check whether the certificate is already stored, marking it as pre-trusted
-    /// or pre-rejected.
+    /// or pre-rejected. A store with no PKI root has nothing stored.
     fn check_certificate_status(&self, name: &str) -> Result<Option<PathBuf>, Error> {
-        if self.rejected_certs_dir().join(name).exists() {
+        let (Some(rejected_dir), Some(trusted_dir)) =
+            (self.rejected_certs_dir(), self.trusted_certs_dir())
+        else {
+            return Ok(None);
+        };
+        if rejected_dir.join(name).exists() {
             warn!("Certificate {name} is untrusted because it resides in the rejected directory",);
             return Err(Error::new(
                 StatusCode::BadSecurityChecksFailed,
@@ -702,7 +850,7 @@ impl CertificateStore {
             ));
         }
 
-        let path = self.trusted_certs_dir().join(name);
+        let path = trusted_dir.join(name);
         if path.exists() {
             return Ok(Some(path));
         }

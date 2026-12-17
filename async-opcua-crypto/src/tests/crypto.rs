@@ -211,7 +211,7 @@ fn rejected_folder_is_limited() {
         CertificateStoreConfig::default().max_rejected(2),
     );
     let count_rejected = || {
-        std::fs::read_dir(cert_store.rejected_certs_dir())
+        std::fs::read_dir(cert_store.rejected_certs_dir().unwrap())
             .unwrap()
             .count()
     };
@@ -234,7 +234,7 @@ fn rejected_folder_is_limited() {
 
     // Even after making room, the folder is assumed to still be full until
     // it is re-checked, so nothing more is stored for now.
-    let first = std::fs::read_dir(cert_store.rejected_certs_dir())
+    let first = std::fs::read_dir(cert_store.rejected_certs_dir().unwrap())
         .unwrap()
         .next()
         .unwrap()
@@ -261,7 +261,7 @@ fn test_and_trust_application_instance_cert() {
 
     // Simulate user/admin copying cert to the trusted folder
     let der = cert.to_der().unwrap();
-    let mut cert_trusted_path = cert_store.trusted_certs_dir();
+    let mut cert_trusted_path = cert_store.trusted_certs_dir().unwrap();
     std::fs::create_dir_all(&cert_trusted_path).unwrap();
     cert_trusted_path.push(CertificateStore::cert_file_name(&cert));
     {
@@ -293,7 +293,7 @@ fn test_and_reject_thumbprint_mismatch() {
     // Simulate user/admin copying cert to the trusted folder and renaming it to cert2's name,
     // e.g. to trick the cert store to trust an untrusted cert
     let der = cert.to_der().unwrap();
-    let mut cert_trusted_path = cert_store.trusted_certs_dir();
+    let mut cert_trusted_path = cert_store.trusted_certs_dir().unwrap();
     std::fs::create_dir_all(&cert_trusted_path).unwrap();
     cert_trusted_path.push(CertificateStore::cert_file_name(&cert2));
     {

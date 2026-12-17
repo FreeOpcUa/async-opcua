@@ -19,6 +19,9 @@ pub use aes::diffie_hellman::{AesKeyPair, DiffieHellmanExchange};
 pub use certificate_store::{
     ApplicationCertificateKind, CertificatePath, CertificateStore, CertificateStoreConfig,
 };
+pub use certificate_validator::{
+    CertificateUsage, CertificateValidationContext, CertificateValidator,
+};
 pub use policy::{AesDerivedKeys, PaddingInfo, SecureChannelRole};
 pub use security_policy::SecurityPolicy;
 pub use thumbprint::Thumbprint;
@@ -31,6 +34,7 @@ pub use user_identity::{
 mod tests;
 
 mod certificate_store;
+mod certificate_validator;
 mod hash;
 pub mod random;
 mod security_policy;

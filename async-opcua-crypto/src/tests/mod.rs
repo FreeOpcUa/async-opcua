@@ -48,3 +48,4 @@ fn make_test_cert_2048() -> (X509, PrivateKey) {
 mod authentication;
 mod crypto;
 mod security_policy;
+mod validator;

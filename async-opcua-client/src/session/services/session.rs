@@ -2,7 +2,8 @@ use std::{sync::Arc, time::Duration};
 
 use opcua_core::{comms::url::hostname_from_url, trace_read_lock, ResponseMessage};
 use opcua_crypto::{
-    self, legacy_encrypt_secret, random, CertificateStore, PKey, SecurityPolicy, X509,
+    self, legacy_encrypt_secret, random, CertificateStore, CertificateUsage,
+    CertificateValidationContext, PKey, SecurityPolicy, X509,
 };
 use opcua_types::{
     ActivateSessionRequest, ActivateSessionResponse, AnonymousIdentityToken,
@@ -476,19 +477,22 @@ impl ActivateSession {
         }
 
         // A None secure channel does not authenticate the certificate returned by the peer.
-        // If that certificate will encrypt a username or issued token, validate it before using
-        // its public key so an on-path attacker cannot decrypt the credentials.
+        // If that certificate will encrypt a username or issued token, or be signed over for an
+        // X509 token, validate it before using it so an on-path attacker cannot decrypt the
+        // credentials or obtain a signature made with the user's key.
         if channel_security_policy == SecurityPolicy::None
             && security_policy != SecurityPolicy::None
             && matches!(
                 self.identity_token,
-                IdentityToken::UserName(_, _) | IdentityToken::IssuedToken(_)
+                IdentityToken::UserName(_, _)
+                    | IdentityToken::IssuedToken(_)
+                    | IdentityToken::X509(_, _)
             )
         {
             let server_certificate = remote_cert.as_ref().ok_or_else(|| {
                 Error::new(
                     StatusCode::BadCertificateInvalid,
-                    "Missing server certificate for encrypting user token",
+                    "Missing server certificate for the user token",
                 )
             })?;
             let hostname = hostname_from_url(self.endpoint.endpoint_url.as_ref()).map_err(|e| {
@@ -500,15 +504,20 @@ impl ActivateSession {
                     ),
                 )
             })?;
+            let usage = if matches!(self.identity_token, IdentityToken::X509(_, _)) {
+                CertificateUsage::UserTokenSignature
+            } else {
+                CertificateUsage::UserTokenEncryption
+            };
             certificate_store
-                .validate_application_instance_cert(
+                .validate_certificate(
                     server_certificate,
-                    security_policy,
-                    Some(&hostname),
-                    Some(self.endpoint.server.application_uri.as_ref()),
+                    &CertificateValidationContext::new(security_policy, usage)
+                        .with_hostname(Some(&hostname))
+                        .with_application_uri(Some(self.endpoint.server.application_uri.as_ref())),
                 )
                 .inspect_err(|e| {
-                    error!("Rejected server certificate used to encrypt user token: {e}");
+                    error!("Rejected server certificate used for the user token: {e}");
                 })?;
         }
 

@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
-/// A type implementing [`Iterator<Item = Option<Duration>`] with simple exponential backoff.
+/// A type implementing [`Iterator<Item = Option<Duration>>`] with simple exponential backoff.
 pub struct ExponentialBackoff {
     max_sleep: Duration,
     max_retries: Option<u32>,

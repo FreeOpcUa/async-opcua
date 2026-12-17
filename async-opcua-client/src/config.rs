@@ -20,6 +20,7 @@ use opcua_core::config::Config;
 use opcua_crypto::SecurityPolicy;
 use opcua_types::{
     ApplicationType, EndpointDescription, Error, MessageSecurityMode, StatusCode, UAString,
+    UserTokenType,
 };
 
 use crate::{Client, IdentityToken, SessionRetryPolicy};
@@ -103,6 +104,18 @@ impl ClientUserToken {
             Ok(())
         } else {
             Err(errors)
+        }
+    }
+
+    /// Get the token type of this user token.
+    pub fn token_type(&self) -> Option<UserTokenType> {
+        if self.password.is_some() {
+            Some(UserTokenType::UserName)
+        } else if self.cert_path.is_some() && self.private_key_path.is_some() {
+            Some(UserTokenType::Certificate)
+        } else {
+            // This would error in `validate`.
+            None
         }
     }
 }
@@ -476,11 +489,20 @@ impl ClientConfig {
             ));
         }
         let endpoint_url = client_endpoint.url.clone();
+        let token_type = if client_endpoint.user_token_id == ANONYMOUS_USER_TOKEN_ID {
+            Some(UserTokenType::Anonymous)
+        } else {
+            self.user_tokens
+                .get(&client_endpoint.user_token_id)
+                .and_then(|t| t.token_type())
+        };
+
         let endpoint = Client::find_matching_endpoint(
             endpoints,
             &endpoint_url,
             security_policy,
             security_mode,
+            token_type,
         )
         .ok_or_else(|| {
             Error::new(

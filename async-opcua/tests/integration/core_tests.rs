@@ -12,7 +12,10 @@ use async_trait::async_trait;
 use bytes::BytesMut;
 use log::debug;
 use opcua::{
-    client::{ClientBuilder, IdentityToken, UARequest},
+    client::{
+        ClientBuilder, ClientEndpoint, ClientUserToken, IdentityToken, Session, SessionBuilder,
+        UARequest,
+    },
     core::comms::tcp_codec::{Message, TcpCodec},
     core::config::Config,
     crypto::{
@@ -27,7 +30,7 @@ use opcua::{
 use opcua_client::{
     services::{CreateSession, Read},
     transport::{AsyncSecureChannel, TcpConnector, TransportPollResult},
-    IssuedTokenWrapper,
+    IssuedTokenWrapper, SessionEventLoop,
 };
 use opcua_server::{
     authenticator::{
@@ -47,8 +50,8 @@ use tokio::{
 use tokio_util::codec::Decoder;
 
 use crate::utils::{
-    client_user_token, client_x509_token, copy_shared_certs, default_server, test_server, Tester,
-    CLIENT_USERPASS_ID, TEST_COUNTER,
+    client_user_token, client_x509_token, copy_shared_certs, default_client, default_server,
+    test_server, Tester, CLIENT_USERPASS_ID, TEST_COUNTER,
 };
 
 #[tokio::test]
@@ -1311,4 +1314,180 @@ async fn x509_token_over_none_validates_server_certificate() {
             assert_eq!(connected.err(), Some(StatusCode::BadCertificateUntrusted));
         }
     }
+}
+
+/// Bind to get a free port, then let go of it, so nothing is listening there.
+async fn closed_port() -> u16 {
+    let listener = TcpListener::bind(format!("{}:0", hostname()))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    port
+}
+
+/// The endpoints the test server really offers, with a decoy endpoint first.
+///
+/// A server can list several endpoints that match on url path, security policy and mode,
+/// but take different user token types. The decoy is a copy of the server's None / None
+/// endpoint, but it only accepts anonymous tokens, and targets a different port.
+/// If the client tries to connect to that endpoint, it fails because the server
+/// isn't actually listening on the given port.
+async fn endpoints_with_decoy(tester: &Tester) -> (Vec<EndpointDescription>, String) {
+    let real = tester
+        .client
+        .get_server_endpoints_from_url(tester.endpoint())
+        .await
+        .unwrap();
+    let real_none = real
+        .iter()
+        .find(|e| {
+            e.security_mode == MessageSecurityMode::None
+                && e.security_policy_uri.as_ref() == SecurityPolicy::None.to_uri()
+        })
+        .expect("test server has a None / None endpoint")
+        .clone();
+    assert!(
+        real_none
+            .user_identity_tokens
+            .iter()
+            .flatten()
+            .any(|p| p.token_type == UserTokenType::UserName),
+        "the real endpoint must accept user name tokens for this test to make sense"
+    );
+
+    let mut decoy = real_none.clone();
+    decoy.endpoint_url = format!("opc.tcp://{}:{}/", hostname(), closed_port().await).into();
+    decoy.user_identity_tokens = Some(
+        real_none
+            .user_identity_tokens
+            .iter()
+            .flatten()
+            .filter(|p| p.token_type == UserTokenType::Anonymous)
+            .cloned()
+            .collect(),
+    );
+
+    let mut endpoints = vec![decoy];
+    endpoints.extend(real);
+    (endpoints, real_none.endpoint_url.as_ref().to_owned())
+}
+
+async fn assert_connects_to(
+    session: Arc<Session>,
+    event_loop: SessionEventLoop<TcpConnector>,
+    expected_url: &str,
+) {
+    assert_eq!(
+        session.endpoint_info().endpoint.endpoint_url.as_ref(),
+        expected_url,
+        "picked an endpoint that doesn't accept the token"
+    );
+
+    let event_loop = event_loop.spawn();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::select! {
+            connected = session.wait_for_connection() => assert!(connected),
+            status = event_loop => panic!("event loop ended with {}", status.unwrap()),
+        }
+    })
+    .await
+    .expect("session never connected");
+    session.disconnect().await.unwrap();
+}
+
+/// Two endpoints match on url, policy and mode, but only the second takes user name tokens.
+/// `connect_to_matching_endpoint` used to take the first.
+#[tokio::test]
+async fn matching_endpoint_skips_endpoint_without_the_token_type() {
+    let tester = Tester::new(test_server(), true).await;
+    let (endpoints, real_url) = endpoints_with_decoy(&tester).await;
+
+    let (session, event_loop) = tester
+        .client
+        .session_builder()
+        .with_endpoints(endpoints)
+        .user_identity_token(client_user_token())
+        .connect_to_matching_endpoint((
+            tester.endpoint().as_str(),
+            SecurityPolicy::None.to_str(),
+            MessageSecurityMode::None,
+        ))
+        .unwrap()
+        .build(tester.client.certificate_store().clone())
+        .unwrap();
+
+    assert_connects_to(session, event_loop, &real_url).await;
+}
+
+/// The same, for an endpoint from the client config, where the token type comes from the
+/// configured user token.
+#[tokio::test]
+async fn configured_endpoint_skips_endpoint_without_the_token_type() {
+    let tester = Tester::new(test_server(), true).await;
+    let (endpoints, real_url) = endpoints_with_decoy(&tester).await;
+
+    let mut client_endpoint = ClientEndpoint::new(tester.endpoint());
+    client_endpoint.user_token_id = CLIENT_USERPASS_ID.to_owned();
+    let config = default_client(tester.test_id, true)
+        .user_token(
+            CLIENT_USERPASS_ID,
+            ClientUserToken::user_pass(
+                CLIENT_USERPASS_ID,
+                format!("{CLIENT_USERPASS_ID}_password"),
+            ),
+        )
+        .endpoint("user_pass", client_endpoint)
+        .into_config();
+
+    let (session, event_loop) = SessionBuilder::new(&config)
+        .with_endpoints(endpoints)
+        .connect_to_endpoint_id("user_pass")
+        .unwrap()
+        .build(tester.client.certificate_store().clone())
+        .unwrap();
+
+    assert_connects_to(session, event_loop, &real_url).await;
+}
+
+/// `Client::connect_to_matching_endpoint` must match against the token it was given, not the
+/// builder's default anonymous token, on a server whose endpoint takes no anonymous tokens.
+#[tokio::test]
+async fn client_matching_endpoint_uses_the_given_token() {
+    let server = test_server().add_endpoint(
+        "user_pass_only",
+        (
+            "/user_pass_only",
+            SecurityPolicy::None,
+            MessageSecurityMode::None,
+            &[CLIENT_USERPASS_ID] as &[&str],
+        ),
+    );
+    let mut tester = Tester::new(server, true).await;
+
+    let (session, event_loop) = tester
+        .connect_path(
+            SecurityPolicy::None,
+            MessageSecurityMode::None,
+            client_user_token(),
+            "user_pass_only",
+        )
+        .await
+        .unwrap();
+    let url = format!("{}user_pass_only", tester.endpoint());
+    assert_connects_to(session, event_loop, &url).await;
+
+    // And an anonymous token has no endpoint to go to.
+    let res = tester
+        .connect_path(
+            SecurityPolicy::None,
+            MessageSecurityMode::None,
+            IdentityToken::Anonymous,
+            "user_pass_only",
+        )
+        .await;
+    assert!(
+        res.is_err(),
+        "matched an endpoint that takes no anonymous tokens"
+    );
 }

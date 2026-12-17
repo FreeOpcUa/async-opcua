@@ -2,7 +2,7 @@ use std::{path::Path, sync::Arc};
 
 use async_trait::async_trait;
 use opcua_crypto::{CertificateStore, PrivateKey, X509};
-use opcua_types::{ByteString, Error, StatusCode};
+use opcua_types::{ByteString, Error, StatusCode, UserTokenType};
 
 #[allow(clippy::double_must_use)]
 #[async_trait]
@@ -118,5 +118,15 @@ impl IdentityToken {
     /// Create a new issued token based identity token from a shared reference.
     pub fn new_issued_token_arc(token_source: Arc<dyn IssuedTokenSource>) -> Self {
         IdentityToken::IssuedToken(IssuedTokenWrapper::new(token_source))
+    }
+
+    /// Get the corresponding user token type for this identity token.
+    pub fn token_type(&self) -> UserTokenType {
+        match self {
+            Self::Anonymous => UserTokenType::Anonymous,
+            Self::UserName(_, _) => UserTokenType::UserName,
+            Self::X509(_, _) => UserTokenType::Certificate,
+            Self::IssuedToken(_) => UserTokenType::IssuedToken,
+        }
     }
 }

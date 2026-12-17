@@ -17,7 +17,7 @@ use chrono::Duration;
 use tracing::{error, trace};
 
 use opcua_crypto::{
-    AesDerivedKeys, CertificateStore, DiffieHellmanExchange, KeySize, PrivateKey, PublicKey,
+    AesDerivedKeys, CertificateStore, KeyExchange, KeySize, PrivateKey, PublicKey,
     SecureChannelRole, SecurityPolicy, X509,
 };
 use opcua_types::{
@@ -64,11 +64,11 @@ pub struct SecureChannel {
     remote_nonce: Vec<u8>,
     /// Our nonce generated while handling open secure channel
     local_nonce: Vec<u8>,
-    /// State for an ongoing diffie-hellman exchange, if any.
+    /// State for an ongoing key exchange, if any.
     /// This is performed as part of the OpenSecureChannel process.
     /// It is initiated by the client, and completed when both sides
     /// have exchanged nonces.
-    diffie_hellman_state: Option<Box<dyn DiffieHellmanExchange>>,
+    key_exchange_state: Option<Box<dyn KeyExchange>>,
 
     /// Client (i.e. other end's set of keys) Symmetric Signing Key, Encrypt Key, IV
     ///
@@ -111,7 +111,7 @@ impl SecureChannel {
             local_keys: None,
             encoding_context: Default::default(),
             remote_keys: HashMap::new(),
-            diffie_hellman_state: None,
+            key_exchange_state: None,
         }
     }
 
@@ -153,7 +153,7 @@ impl SecureChannel {
             local_keys: None,
             encoding_context,
             remote_keys: HashMap::new(),
-            diffie_hellman_state: None,
+            key_exchange_state: None,
         }
     }
 
@@ -342,22 +342,18 @@ impl SecureChannel {
     }
 
     /// Creates a nonce for the connection. The nonce should be the same size as the symmetric key
-    pub fn begin_diffie_hellman_exchange(&mut self) {
-        let exchange = self
-            .security_policy
-            .begin_diffie_hellman_exchange(self.role);
+    pub fn begin_key_exchange(&mut self) {
+        let exchange = self.security_policy.begin_key_exchange(self.role);
         self.local_nonce = exchange.get_local_nonce();
-        self.diffie_hellman_state = Some(exchange);
+        self.key_exchange_state = Some(exchange);
     }
 
     #[cfg(test)]
-    pub(crate) fn begin_diffie_hellman_exchange_with_local_nonce(&mut self, local_nonce: &[u8]) {
-        let mut exchange = self
-            .security_policy
-            .begin_diffie_hellman_exchange(self.role);
+    pub(crate) fn begin_key_exchange_with_local_nonce(&mut self, local_nonce: &[u8]) {
+        let mut exchange = self.security_policy.begin_key_exchange(self.role);
         exchange.set_local_nonce(local_nonce);
         self.local_nonce = exchange.get_local_nonce();
-        self.diffie_hellman_state = Some(exchange);
+        self.key_exchange_state = Some(exchange);
     }
 
     /// Sets the remote certificate
@@ -460,10 +456,10 @@ impl SecureChannel {
     /// are used to secure Messages sent by the Server.
     ///
     pub fn derive_keys(&mut self) -> Result<(), Error> {
-        let Some(exchange) = self.diffie_hellman_state.take() else {
+        let Some(exchange) = self.key_exchange_state.take() else {
             return Err(Error::new(
                 StatusCode::BadInternalError,
-                "Diffie-Hellman exchange has not been started",
+                "Key exchange has not been started",
             ));
         };
 

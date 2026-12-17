@@ -6,7 +6,7 @@ pub(crate) mod rsa;
 pub use aes::AesDerivedKeys;
 
 use crate::{
-    aes::diffie_hellman::{DiffieHellmanExchange, NoneDiffieHellman},
+    aes::key_exchange::{KeyExchange, NoneKeyExchange},
     PrivateKey, PublicKey,
 };
 
@@ -116,7 +116,7 @@ pub(crate) trait SecurityPolicyImpl {
         dst: &mut [u8],
     ) -> Result<usize, Error>;
 
-    fn begin_diffie_hellman_exchange(role: SecureChannelRole) -> Box<dyn DiffieHellmanExchange>;
+    fn begin_key_exchange(role: SecureChannelRole) -> Box<dyn KeyExchange>;
 
     /// Sign the data in `data` using the signing key in `keys`, writing the result to
     /// `signature`.
@@ -189,8 +189,8 @@ impl SecurityPolicyImpl for NonePolicy {
         32
     }
 
-    fn begin_diffie_hellman_exchange(_role: SecureChannelRole) -> Box<dyn DiffieHellmanExchange> {
-        Box::new(NoneDiffieHellman::new())
+    fn begin_key_exchange(_role: SecureChannelRole) -> Box<dyn KeyExchange> {
+        Box::new(NoneKeyExchange::new())
     }
 
     fn plain_text_block_size() -> usize {

@@ -1,5 +1,5 @@
 mod aeskey;
-pub(crate) mod diffie_hellman;
+pub(crate) mod key_exchange;
 mod rsa_private_key;
 
 pub use aeskey::AesKey;

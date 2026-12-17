@@ -4,7 +4,7 @@ use opcua_types::{Error, StatusCode};
 use rsa::{Oaep, Pkcs1v15Encrypt};
 
 use crate::{
-    aes::{calculate_cipher_text_size, diffie_hellman::RsaDiffieHellman},
+    aes::{calculate_cipher_text_size, key_exchange::RsaEncryptedKeyExchange},
     hash,
     policy::{
         aes::{
@@ -269,10 +269,10 @@ impl<T: RsaSecurityPolicy + 'static> SecurityPolicyImpl for RsaPolicy<T> {
             .map_err(|e| Error::new(StatusCode::BadSecurityChecksFailed, e))
     }
 
-    fn begin_diffie_hellman_exchange(
+    fn begin_key_exchange(
         _role: SecureChannelRole,
-    ) -> Box<dyn crate::aes::diffie_hellman::DiffieHellmanExchange> {
-        Box::new(RsaDiffieHellman::<T>::new())
+    ) -> Box<dyn crate::aes::key_exchange::KeyExchange> {
+        Box::new(RsaEncryptedKeyExchange::<T>::new())
     }
 
     fn symmetric_decrypt(

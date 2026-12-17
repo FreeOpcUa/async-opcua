@@ -675,6 +675,11 @@ impl SessionController {
         security_mode: MessageSecurityMode,
     ) -> Result<(), StatusCode> {
         let security_policy = self.channel.security_policy();
+        // Discovery shall not require message security (OPC UA Part 4, 5.5.1). CreateSession
+        // still requires an endpoint with the security of the channel.
+        if security_policy == SecurityPolicy::None && security_mode == MessageSecurityMode::None {
+            return Ok(());
+        }
         let endpoints = self.info.config.endpoints.values();
         let mut policy_offered = false;
         for e in endpoints {

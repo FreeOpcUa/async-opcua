@@ -316,26 +316,47 @@ impl<'a, C> SessionBuilder<'a, (), Vec<EndpointDescription>, C> {
 
     /// Attempt to pick the "best" endpoint. If `secure` is `false` this means
     /// any unencrypted endpoint that supports the configured identity token.
-    /// If `secure` is `true`, the endpoint that supports the configured identity token with the highest
-    /// `securityLevel`.
+    /// If `secure` is `true`, the secure endpoint that supports the configured identity
+    /// token with the highest `securityLevel`. This fails if there is no such endpoint, it
+    /// will never fall back to an unencrypted endpoint.
+    ///
+    /// Only endpoints with a security policy this client supports are considered.
+    ///
+    /// The endpoint URL is used exactly as the server advertised it. If the server
+    /// advertises a hostname the client can't reach (e.g. behind NAT), pick the endpoint
+    /// yourself, replace the hostname, and use [`SessionBuilder::connect_to_endpoint_directly`].
+    ///
+    /// The endpoint must accept the configured user identity token type,
+    /// so call [`SessionBuilder::user_identity_token`] _before_ this method.
     pub fn connect_to_best_endpoint(
         self,
         secure: bool,
     ) -> Result<SessionBuilder<'a, EndpointDescription, Vec<EndpointDescription>, C>, Error> {
+        let mut candidates = self.endpoints.iter().filter(|e| {
+            let policy = SecurityPolicy::from_uri(e.security_policy_uri.as_ref());
+            let is_secure = match (policy, e.security_mode) {
+                (SecurityPolicy::None, MessageSecurityMode::None) => false,
+                // Unsupported policy, or no security with a signing mode.
+                (SecurityPolicy::None | SecurityPolicy::Unknown, _) => return false,
+                (_, MessageSecurityMode::Sign | MessageSecurityMode::SignAndEncrypt) => true,
+                // A real policy with mode None or Invalid.
+                _ => return false,
+            };
+            is_secure == secure && self.endpoint_supports_token(e)
+        });
         let endpoint = if secure {
-            self.endpoints
-                .iter()
-                .filter(|e| self.endpoint_supports_token(e))
-                .max_by(|a, b| a.security_level.cmp(&b.security_level))
+            candidates.max_by(|a, b| a.security_level.cmp(&b.security_level))
         } else {
-            self.endpoints.iter().find(|e| {
-                e.security_mode == MessageSecurityMode::None && self.endpoint_supports_token(e)
-            })
+            candidates.next()
         };
         let Some(endpoint) = endpoint else {
             return Err(Error::new(
                 StatusCode::BadInvalidArgument,
-                "No suitable endpoint found",
+                format!(
+                    "No suitable {} endpoint found that supports user token type {:?}",
+                    if secure { "secure" } else { "unencrypted" },
+                    self.inner.user_identity_token.token_type()
+                ),
             ));
         };
         Ok(SessionBuilder {
@@ -466,5 +487,157 @@ where
             self.config,
             ctx,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use opcua_crypto::SecurityPolicy;
+    use opcua_types::{EndpointDescription, MessageSecurityMode, UserTokenPolicy, UserTokenType};
+
+    use crate::{ClientConfig, IdentityToken};
+
+    use super::SessionBuilder;
+
+    fn endpoint(
+        name: &str,
+        policy: &str,
+        mode: MessageSecurityMode,
+        level: u8,
+        token: UserTokenType,
+    ) -> EndpointDescription {
+        let mut e = EndpointDescription::from((
+            format!("opc.tcp://server:4840/{name}").as_str(),
+            policy,
+            mode,
+            vec![UserTokenPolicy {
+                token_type: token,
+                ..Default::default()
+            }],
+        ));
+        e.security_level = level;
+        e
+    }
+
+    fn best(
+        endpoints: Vec<EndpointDescription>,
+        token: IdentityToken,
+        secure: bool,
+    ) -> Option<String> {
+        let config = ClientConfig::default();
+        SessionBuilder::new(&config)
+            .with_endpoints(endpoints)
+            .user_identity_token(token)
+            .connect_to_best_endpoint(secure)
+            .ok()
+            .map(|b| b.endpoint.endpoint_url.as_ref().to_owned())
+    }
+
+    fn user_name() -> IdentityToken {
+        IdentityToken::UserName("user".to_owned(), "pass".into())
+    }
+
+    #[test]
+    fn secure_never_falls_back_to_an_unencrypted_endpoint() {
+        let endpoints = vec![
+            endpoint(
+                "none",
+                SecurityPolicy::None.to_uri(),
+                MessageSecurityMode::None,
+                0,
+                UserTokenType::UserName,
+            ),
+            endpoint(
+                "secure",
+                SecurityPolicy::Basic256Sha256.to_uri(),
+                MessageSecurityMode::SignAndEncrypt,
+                10,
+                UserTokenType::Anonymous,
+            ),
+        ];
+        // Only the unencrypted endpoint takes user names.
+        assert_eq!(best(endpoints.clone(), user_name(), true), None);
+        assert_eq!(
+            best(endpoints.clone(), user_name(), false).as_deref(),
+            Some("opc.tcp://server:4840/none")
+        );
+        assert_eq!(
+            best(endpoints, IdentityToken::Anonymous, true).as_deref(),
+            Some("opc.tcp://server:4840/secure")
+        );
+    }
+
+    #[test]
+    fn secure_picks_the_highest_security_level_among_supported_endpoints() {
+        let endpoints = vec![
+            endpoint(
+                "sign",
+                SecurityPolicy::Basic256Sha256.to_uri(),
+                MessageSecurityMode::Sign,
+                5,
+                UserTokenType::UserName,
+            ),
+            endpoint(
+                "encrypt",
+                SecurityPolicy::Aes256Sha256RsaPss.to_uri(),
+                MessageSecurityMode::SignAndEncrypt,
+                10,
+                UserTokenType::UserName,
+            ),
+            // Higher level, but a policy this client doesn't know.
+            endpoint(
+                "unknown",
+                "http://example.com/SecurityPolicy#Future",
+                MessageSecurityMode::SignAndEncrypt,
+                100,
+                UserTokenType::UserName,
+            ),
+            // Higher level, but doesn't take user names.
+            endpoint(
+                "anon",
+                SecurityPolicy::Aes256Sha256RsaPss.to_uri(),
+                MessageSecurityMode::SignAndEncrypt,
+                50,
+                UserTokenType::Anonymous,
+            ),
+        ];
+        assert_eq!(
+            best(endpoints, user_name(), true).as_deref(),
+            Some("opc.tcp://server:4840/encrypt")
+        );
+    }
+
+    #[test]
+    fn malformed_endpoints_are_never_picked() {
+        let endpoints = vec![
+            // Claims to sign, but with no security policy.
+            endpoint(
+                "sign_none",
+                SecurityPolicy::None.to_uri(),
+                MessageSecurityMode::Sign,
+                100,
+                UserTokenType::Anonymous,
+            ),
+            // A real policy with no security mode.
+            endpoint(
+                "mode_none",
+                SecurityPolicy::Basic256Sha256.to_uri(),
+                MessageSecurityMode::None,
+                100,
+                UserTokenType::Anonymous,
+            ),
+            endpoint(
+                "unknown_none",
+                "http://example.com/SecurityPolicy#Future",
+                MessageSecurityMode::None,
+                100,
+                UserTokenType::Anonymous,
+            ),
+        ];
+        assert_eq!(
+            best(endpoints.clone(), IdentityToken::Anonymous, true),
+            None
+        );
+        assert_eq!(best(endpoints, IdentityToken::Anonymous, false), None);
     }
 }

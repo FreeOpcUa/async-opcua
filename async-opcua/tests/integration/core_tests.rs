@@ -1088,6 +1088,41 @@ async fn open_secure_channel_requires_offered_security() {
         .unwrap();
 }
 
+/// Part 4, 5.5.1: discovery does not require message security, even if no endpoint offers
+/// security policy None. A session without security is still rejected.
+#[tokio::test]
+async fn discovery_without_security_when_all_endpoints_are_secured() {
+    let mut server = test_server();
+    server
+        .config_mut()
+        .endpoints
+        .retain(|k, _| k == "basic256sha256_sign_encrypt");
+    let mut tester = Tester::new(server, true).await;
+
+    let endpoints = tester
+        .client
+        .get_server_endpoints_from_url(tester.endpoint())
+        .await
+        .unwrap();
+    assert_eq!(endpoints.len(), 1);
+    assert_eq!(
+        endpoints[0].security_mode,
+        MessageSecurityMode::SignAndEncrypt
+    );
+
+    let unsecured = EndpointDescription::from((
+        &tester.endpoint() as &str,
+        SecurityPolicy::None.to_str(),
+        MessageSecurityMode::None,
+    ));
+    let (session, event_loop) = tester
+        .client
+        .connect_to_endpoint_directly(unsecured, IdentityToken::Anonymous)
+        .unwrap();
+    let err = connect_result(session, event_loop).await.err();
+    assert_eq!(err, Some(StatusCode::BadTcpEndpointUrlInvalid));
+}
+
 type SeenUsages = Arc<std::sync::Mutex<Vec<CertificateUsage>>>;
 
 /// A validator that records the usage it was called with and returns `result` for every

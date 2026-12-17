@@ -267,6 +267,20 @@ pub fn copy_shared_certs(test_id: u16, desc: &ApplicationDescription) {
         .unwrap();
     }
 
+    // Test IDs are handed out in the order tests start, so the same ID goes to a different test
+    // on the next run. Start from empty PKI directories, or a test inherits whatever an earlier
+    // test with this ID left behind, such as a server certificate in `rejected`.
+    for dir in [
+        format!("pki-server/{test_id}"),
+        format!("pki-client/{test_id}"),
+    ] {
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("failed to clear {dir}: {e}"),
+        }
+    }
+
     std::fs::create_dir_all(format!("pki-server/{test_id}/own")).unwrap();
     std::fs::create_dir_all(format!("pki-server/{test_id}/private")).unwrap();
     std::fs::create_dir_all(format!("pki-client/{test_id}/own")).unwrap();

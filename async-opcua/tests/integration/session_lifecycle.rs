@@ -3,14 +3,17 @@
 use std::{
     net::SocketAddr,
     sync::{atomic::Ordering, Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use opcua::{
     client::{IdentityToken, SessionConnectMode, SessionPollResult},
     crypto::SecurityPolicy,
-    types::{MessageSecurityMode, NodeId, StatusCode, UserTokenPolicy},
+    types::{
+        AttributeId, MessageSecurityMode, NodeId, StatusCode, TimestampsToReturn, UserTokenPolicy,
+        VariableId,
+    },
 };
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -18,7 +21,7 @@ use tokio::{
 };
 
 use crate::utils::{
-    client_user_token, default_client, hostname, test_server, Tester, TEST_COUNTER,
+    client_user_token, default_client, hostname, read_value_id, test_server, Tester, TEST_COUNTER,
 };
 
 /// Bind to get a free port, then let go of it, so nothing is listening there.
@@ -270,4 +273,98 @@ async fn secured_user_name_session_is_reactivated_after_connection_loss() {
         matches!(mode, SessionConnectMode::ReactivatedSession(_)),
         "got {mode:?}"
     );
+}
+
+async fn next_connect(
+    modes: &mut tokio::sync::mpsc::UnboundedReceiver<SessionConnectMode>,
+) -> SessionConnectMode {
+    tokio::time::timeout(Duration::from_secs(10), modes.recv())
+        .await
+        .expect("never connected")
+        .unwrap()
+}
+
+/// A token renewal whose caller went away, on a connection that then dies before the answer
+/// comes back, must not affect the next connection. The renewal is kept in flight for the next
+/// caller to pick up (issue #296). After a reconnect it can only fail, and that failure must
+/// neither be reported to an unrelated request nor leave the finished renewal behind to be
+/// polled again at the next renewal.
+#[tokio::test]
+async fn renewal_left_over_from_a_lost_connection_is_discarded() {
+    let lifetime_ms = 1_000;
+    let test_id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let server = test_server().max_secure_channel_token_lifetime_ms(lifetime_ms);
+    let client = default_client(test_id, false).channel_lifetime(lifetime_ms);
+    let mut tester = Tester::new_custom_client(server, client).await;
+    let proxy = Proxy::start(tester.addr).await;
+
+    let mut endpoint = tester
+        .client
+        .get_server_endpoints_from_url(tester.endpoint())
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| {
+            e.security_mode == MessageSecurityMode::SignAndEncrypt
+                && e.security_policy_uri.as_ref() == SecurityPolicy::Basic256Sha256.to_uri()
+        })
+        .unwrap();
+    endpoint.endpoint_url = format!("opc.tcp://{}:{}/", hostname(), proxy.port).into();
+
+    let (session, event_loop) = tester
+        .client
+        .connect_to_endpoint_directly(endpoint, IdentityToken::Anonymous)
+        .unwrap();
+    let (modes_tx, mut modes) = tokio::sync::mpsc::unbounded_channel();
+    let running = tokio::spawn(async move {
+        let mut stream = std::pin::pin!(event_loop.enter());
+        while let Some(Ok(activity)) = stream.next().await {
+            if let SessionPollResult::Reconnected(mode) = activity {
+                let _ = modes_tx.send(mode);
+            }
+        }
+    });
+    next_connect(&mut modes).await;
+
+    let node = read_value_id(
+        AttributeId::Value,
+        VariableId::Server_ServerStatus_CurrentTime,
+    );
+    let read = || {
+        session.read(
+            std::slice::from_ref(&node),
+            TimestampsToReturn::Neither,
+            0.0,
+        )
+    };
+
+    // Past 75 % of the token's lifetime, so the next request renews it.
+    tokio::time::sleep(Duration::from_millis(u64::from(lifetime_ms) * 4 / 5)).await;
+
+    // Cut the connection, then start a renewal and drop it. The test runs on a single thread,
+    // so the transport can't see the connection is gone before the renewal is queued, and the
+    // renewal's answer never arrives.
+    proxy.cut();
+    assert!(
+        read().now_or_never().is_none(),
+        "the read finished in a single poll, so it never waited on the renewal"
+    );
+
+    let mode = next_connect(&mut modes).await;
+    assert!(
+        matches!(mode, SessionConnectMode::ReactivatedSession(_)),
+        "got {mode:?}"
+    );
+
+    // Read across a couple of renewals on the new connection.
+    let until = Instant::now() + Duration::from_millis(u64::from(lifetime_ms) * 3);
+    let mut reads = 0;
+    while Instant::now() < until {
+        read()
+            .await
+            .unwrap_or_else(|e| panic!("read {reads} failed: {e}"));
+        reads += 1;
+    }
+    assert!(!running.is_finished(), "the session's event loop ended");
+    let _ = session.disconnect().await;
 }

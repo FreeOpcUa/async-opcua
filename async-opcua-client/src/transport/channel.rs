@@ -5,6 +5,7 @@ use crate::{
     transport::core::TransportPollResult,
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
+use futures::{future::BoxFuture, FutureExt};
 use opcua_core::{
     comms::secure_channel::SecureChannel, sync::RwLock, trace_read_lock, trace_write_lock,
     RequestMessage, ResponseMessage,
@@ -40,7 +41,8 @@ pub struct AsyncSecureChannel {
     certificate_store: Arc<CertificateStore>,
     transport_config: TransportConfiguration,
     state: Arc<SecureChannelState>,
-    issue_channel_lock: tokio::sync::Mutex<()>,
+    issue_channel_lock:
+        tokio::sync::Mutex<Option<BoxFuture<'static, Result<ResponseMessage, Error>>>>,
     channel_lifetime: u32,
 
     request_send: ArcSwapOption<RequestSend>,
@@ -185,7 +187,7 @@ impl AsyncSecureChannel {
 
         Self {
             transport_config,
-            issue_channel_lock: tokio::sync::Mutex::new(()),
+            issue_channel_lock: tokio::sync::Mutex::new(None),
             state: Arc::new(SecureChannelState::new(
                 ignore_clock_skew,
                 secure_channel.clone(),
@@ -207,25 +209,48 @@ impl AsyncSecureChannel {
         // this avoids renewing it multiple times if the client sends many requests in quick
         // succession.
         // Also, if the channel is currently being renewed, we need to wait for the new security token.
-        let _guard = self.issue_channel_lock.lock().await;
+        //
+        // A renewal needs to block any outgoing messages until its done, to guarantee the
+        // token is renewed before any other messages start sending. However since the
+        // future driving this call is owned by the user, it might be dropped at any time.
+        // To avoid re-issuing a renewal request while the other is in-flight, store
+        // the pending renewal in the guard and await that if it's present after
+        // the lock is taken.
+        let mut guard = self.issue_channel_lock.lock().await;
+
+        // Finish a renewal left behind by a dropped caller before deciding whether another is
+        // needed. Its result is not this caller's: if it failed, the token still needs renewing
+        // and the check below starts a new renewal. This also discards a renewal left over from a
+        // previous connection, which fails as soon as it's polled.
+        if let Some(pending) = guard.as_mut() {
+            let res = pending.await;
+            *guard = None;
+            if let Err(e) = res {
+                debug!("An earlier secure channel renewal failed: {e}");
+            }
+        }
+
         let should_renew_security_token = {
             let secure_channel = trace_read_lock!(self.secure_channel);
             secure_channel.should_renew_security_token()
         };
+        if !should_renew_security_token {
+            return Ok(());
+        }
 
-        if should_renew_security_token {
-            let request = self.state.begin_issue_or_renew_secure_channel(
-                SecurityTokenRequestType::Renew,
-                self.channel_lifetime,
-                Duration::from_secs(30),
-                send,
-            );
+        let request = self.state.begin_issue_or_renew_secure_channel(
+            SecurityTokenRequestType::Renew,
+            self.channel_lifetime,
+            Duration::from_secs(30),
+            send,
+        );
+        let res = guard.insert(request.send().boxed()).await;
+        // Polling the finished future again would panic.
+        *guard = None;
 
-            let resp = request.send().await?;
-
-            if !matches!(resp, ResponseMessage::OpenSecureChannel(_)) {
-                return Err(process_unexpected_response(resp));
-            }
+        let resp = res?;
+        if !matches!(resp, ResponseMessage::OpenSecureChannel(_)) {
+            return Err(process_unexpected_response(resp));
         }
         Ok(())
     }

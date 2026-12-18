@@ -1,6 +1,6 @@
 [package]
 name = "async-opcua-crypto"
-version = "0.19.0"
+version = "0.20.0"
 description = "OPC UA cryptography library"
 authors = ["Adam Lock <locka99@gmail.com>", "Einar Omang <einar@omang.com>"]
 repository = "https://github.com/freeopcua/async-opcua"
@@ -25,7 +25,7 @@ serde = { workspace = true }
 tracing = { workspace = true }
 digest = { workspace = true }
 
-async-opcua-types = { path = "../async-opcua-types", version = "0.19.0" }
+async-opcua-types = { path = "../async-opcua-types", version = "0.20.0" }
 
 aes = { workspace = true }
 cbc = { workspace = true }

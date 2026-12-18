@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.20.0
+
+A large release with numerous security fixes and a few functional improvements. This contains a huge number of bug fixes, several of which are security sensitive, so updating is highly recommended.
 
 ### Client
 
@@ -9,10 +11,29 @@
  - Add `ClientBuilder::application_certificate`, which holds the application certificate and private key of the client in memory. The client then neither reads nor writes any file for its own identity, and creates no PKI directories.
  - Add `ClientBuilder::certificate_validator`, which decides in code whether a server certificate is trusted, instead of the `trusted` and `rejected` directories.
  - Add `Client::new_with_certificate_store`, to create a client from a custom `CertificateStore`.
+ - Improve subscription durability by correctly re-publishing missed notifications.
+ - Allow pinning a request to a session, to prevent it from being sent on a different session after a reconnect.
+
+#### Changed
+
+ - Terminate `wait_for_connection` if the event loop stops.
+ - Automatic endpoint selection now properly considers user token type.
 
 #### Fixed
 
  - Validate the server certificate before signing over it for an X509 user identity token on an unsecured channel, as is already done before encrypting a username or issued token.
+ - Properly ignore server certificates if connecting using an unencrypted/unsigned connection.
+ - Fix bug causing the subscription loop to get stuck after `BadTooManyPublishRequests`.
+ - Properly forward decoding errors to the caller, instead of just returning "Connection closed".
+ - Properly restart the subscription event loop after reconnecting to the server.
+ - On session shutdown, cancel any pending connection attempts.
+ - Use client time instead of server time to decide when to renew a channel token.
+ - Try all IPs if a hostname resolves to multiple.
+ - Correctly fall back on the endpoint security policy for a user token policy without one set.
+ - Reject insecure endpoints in `connect_to_best_endpoint` if `secure` is `true`.
+ - Fix a theoretical panic on windows when creating the session.
+ - Fix session reactivation on secured endpoints. This would fail due to an issue with the `nonce` we kept.
+ - Fix a potential race condition if a send future that triggered channel renewal was dropped.
 
 ### Common
 
@@ -21,10 +42,92 @@
  - Add `CertificateStore::new_in_memory` and `CertificateStore::set_own_key_pair`, for a certificate store with no PKI root that never reads or writes any file.
  - Add the `CertificateValidator` trait, `CertificateValidationContext` and `CertificateUsage`, set with `CertificateStoreConfig::certificate_validator`, and `CertificateStore::validate_certificate`.
  - Add `X509::sha256_fingerprint`.
+ - Cache certificates in memory instead of reading them from disk every time. There's a public `reload` method that can be called to manually trigger reloading the certificates from disk.
+ - Add a `recursive` field attribute to the encoding macros, which adds a call to the depth lock.
 
 #### Changed
 
  - Breaking: `CertificateStore::trusted_certs_dir` and `rejected_certs_dir` now return `Option<PathBuf>`, which is `None` for a store with no PKI root.
+ - Significant refactoring in the crypto code, some of which results in publicly visible changes. Notably, key exchange is now wrapped in a `KeyExchange` trait that is returned from the policy and mutated from the channel.
+ - The certificate store may now regenerate invalid, partial, or expired certificates.
+ - Logging messages in detail is now behind an environment variable, `OPCUA_TRACE_MESSAGES`.
+
+#### Fixed
+
+ - Enforce `max_message_size` on incoming TCP message headers. Before, this limit was partially ignored.
+ - Guard against adverserial `value_rank` in `Argument`.
+ - Accept full certificate chains during channel establishment, even if we just use the leaf certificate.
+ - Remove unused default features on the `postcard` dependency.
+ - Correctly look for the application URI in the certificate. It is the first _URI_, not necessarily the first entry.
+ - Fix parsing of relative paths with namespace > 9.
+ - Use proper numeric comparison for DateTime in content filters.
+ - Allow comparisons between non-primitive types in content filters.
+ - Fix byte_len on dynamic structures containing arrays.
+ - Properly evaluate operators where one of the operands is `null` to `null` themselves, as specified by the standard.
+ - Correctly reject messages of exactly 8 bytes.
+ - Reject too-large messages earlier, instead of waiting until all chunks are received.
+ - Take a decoding depth lock in a few more places, preventing a few possible sites of deep recursion.
+
+#### Security
+ - Update RustCrypto packages to resolve a number of reported vulnerabilities in `rsa`.
+ - Swap `serde_yaml` for `yaml_serde`, since the former is deprecated.
+ - More agressively sanitize certificate CN in PKI folders, to avoid malicious file names. Note that this may cause certificates to land in the rejected folder again after an update.
+
+### Codegen
+
+#### Added
+
+ - Add `extra_struct_attributes` and `extra_enum_attributes` options to the `types` target, allowing custom attributes on generated types.
+
+#### Changed
+
+ - Generate values as their _default_ instead of just leaving them null, for non-nullable values such as numbers or enums.
+
+### Server
+
+#### Added
+ 
+ - Expose the state of each reverse connection through `ServerHandle::reverse_connect_status`.
+ - Expose server limits, locales, and diagnostic status from the default core node manager.
+ - Add limits on the maximum number of sessions per user and per channel, as well as the total number of anonymous sessions.
+
+#### Changed
+
+ - Remove the internal notification queue for subscriptions. This should not result in any user-visible changes, but may fix some bugs.
+
+#### Fixed
+
+ - Re-check the `nonce` during session activation, preventing a potential race where a server might accidentally accept a connection it wasn't supposed to.
+ - Fix issue causing the second of two close (within one sampling interval) values to be left un-sent until another message arrived.
+ - Set the default monitored item filter to StatusValue, as specified by the standard.
+ - Return `Variant::Empty` for rejected select clauses, instead of just skipping them entirely, so that the returned entry array is the same length as the requested array.
+ - Return the public endpoint URL from GetEndpoints and FindServers.
+ - Mark the correct value on monitored item queue overflow.
+ - Correctly fall back on the security policy if there's no URI in a UserTokenPolicy.
+ - Fix the timestamp on deferred values to actually match the time they were generated.
+ - Correctly expire tokens. They were being expired way too late due to an error in a duration, and a bug in updating the token creation time.
+ - Return `BadNodeIdUnknown` for missing nodes instead of `Good`, in the in-memory node managers, both on `Browse` and `CreateMonitoredItems` calls.
+ - Return the current time when reading server status, even when nothing is subscribed to it.
+ - Reject a number of invalid writes, we now check `AccessLevel` properly, and data types in a few more cases.
+ - Accept writing an empty array to any array type.
+ - Use `AccessLevel` only to restrict access to the _value_ of a node.
+ - When decoding an empty array, do not set the array dimensions field.
+ - Fix the order of references in `BrowseNext` calls in some cases.
+ - Return `BadNotWritable` for nodes in the core namespace.
+ - Properly set a continuation point on `BrowseNext` in the diagnostics node manager.
+ - Set the internal next publishing time based on the previous publishing time, not the current time.
+ - Correctly check certificate application URI when validating sessions.
+ - Immediately evict the session if a non `ActivateSession` request is made after a `CreateSession` request, which is how the standard describes the intended behavior.
+ - Fix request timeout evaluation.
+ - Correctly require session transfer to be on the same user token, and to reject `Sign` connections.
+ - Properly require the same policy and mode on channel renewal.
+ - Verify that created channels actually match an offered endpoint.
+ - Always allow connecting using a None/None channel, if only to do `GetEndpoints`.
+
+#### Security
+
+ - Remove unactivated sessions from the server when the connection they were created on is closed. This helps prevent a potential DoS attack.
+ - Evict the oldest session when out of available sessions, following the standard. This also may help prevent DoS attacks.
 
 ## [0.19.0] - 2026-07-18
 

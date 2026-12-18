@@ -2,18 +2,9 @@
 
 ## OPC UA
 
-OPC UA is a very large standard. The specification runs across THIRTEEN(!) parts that describe services, address space, security, information model, mappings (communication protocol), alarms, history, discovery, aggregates and more.
+OPC UA is a very large standard. The specification runs across an ever-growing number of parts that describe services, address space, security, information model, mappings (communication protocol), alarms, history, discovery, aggregates and more.
 
-This implementation obviously does not implement all that. Instead it is equivalent to the OPC UA Embedded profile, which allows for:
-
-* Communication over opc.tcp://
-* Encryption
-* Endpoints
-* Services
-* Subscriptions and monitored items
-* Events
-
-As the project proceeds more functionality will be added with a lot of code backfilling.
+This implementation does not implement the entire OPC-UA standard. It aims to lay a foundation to make it possible to build arbitrary OPC-UA applications in rust, as well as provide tools to make _simple_ OPC-UA usage easy.
 
 ## Project Layout
 
@@ -27,7 +18,7 @@ OPC UA for Rust is split over several crates which are periodically published:
 * [`async-opcua-server`](../async-opcua-server) - contains the server side API. The server may optionally use `async-opcua-client` to register the server with a local discovery server.
 * [`async-opcua-nodes`](../async-opcua-nodes) - contains the `NodeType` as well as types necessary to define the core namespace.
 * [`async-opcua-core-namespace`](../async-opcua-core-namespace) - contains the generated code for populating the core namespace.
-* [`async-opcua-xml](../async-opcua-xml) - contains tools for parsing various OPC-UA XML files. Used by async-opcua-codegen and by async-opcua-nodes for loading NodeSet2 files at runtime. Only included with the `xml` feature.
+* [`async-opcua-xml`](../async-opcua-xml) - contains tools for parsing various OPC-UA XML files. Used by async-opcua-codegen and by async-opcua-nodes for loading NodeSet2 files at runtime. Only included with the `xml` feature.
 * [`async-opcua-macros`](../async-opcua-macros) - procedural macros for encoding, decoding, events, and likely more in the future.
 * [`async-opcua-codegen`](../async-opcua-codegen) - a command line tool for generating code based on OPC-UA XML files.
 * [`async-opcua-certificate-creator`](../tools/certificate-creator) - a command-line tool for creating OPC UA compatible public cert and private key.
@@ -71,9 +62,11 @@ OPC UA defines a lot of types. Some of those correspond to Rust primitives while
 
 All types can be encoded / decoded to a stream according to the opc.tcp:// binary transport. They do so by implementing a `BinaryEncodable` and `BinaryDecodable` traits. The three functions on this trait allow a struct to be deserialized, serialized, or the byte size of it to be calculated.
 
+Every OPC-UA type we provide also implements `JsonEncodable`, `JsonDecodable`, `XmlEncodable`, and `XmlDecodable` for JSON and XML support.
+
 Typically encoding will begin with a structure, e.g. `CreateSubscriptionRequest` whose implementation will encode each member in turn.
 
-Types can also be encoded into `ExtensionObject`s in a simple fashion.
+Types can also be encoded into `ExtensionObject`s, which are wrappers around arbitrary types with runtime type resolution.
 
 ```rust
 let operand = AttributeOperand { /* ... */ };
@@ -175,26 +168,9 @@ pub struct NodeId {
 }
 ```
 
-### Lint exceptions for OPC UA
-
-OPC UA has some really long PascalCase ids, many of which are further broken up by underscores. I've tried converting the name to upper snake and they look terrible. I've tried removing underscores and they look terrible.
-
-So the names and underscores are preserved as-in in generated code even though they generate lint errors. The lint rules are disabled for generated code.
-
-For example:
-
-```rust
-#[allow(non_camel_case_types)]
-#[derive(Debug, PartialEq, Copy, Clone)]
-pub enum VariableId {
-    //... thousands of ids, many like this or worse
-    ExclusiveRateOfChangeAlarmType_LimitState_LastTransition_EffectiveTransitionTime = 11474,
-}
-```
-
 ### Status codes
 
-Status codes are managed by the `StatusCode` struct, which is jsut a wrapper around `u32`. Built in status codes are given as associated constants, and the type contains methods suc has `set_limit` to set flags.
+Status codes are managed by the `StatusCode` struct, which is just a wrapper around `u32`. Built in status codes are given as associated constants, and the type contains methods such as `set_limit` to set flags.
 
 Status code subscription is also available at runtime through `sub_code().description()`.
 
@@ -203,10 +179,6 @@ Status code subscription is also available at runtime through `sub_code().descri
 All code (with the exceptions noted for OPC UA) should be follow the most current Rust RFC coding guidelines for naming conventions, layout etc.
 
 Code should be formatted with rustfmt. CI checks for clean execution of `cargo fmt --all`.
-
-## Encryption
-
-OPC UA for Rust now uses a set of pure rust crates for cryptography.
 
 ## Address Space
 
@@ -240,8 +212,6 @@ Tokio is used to provide asynchronous I/O and timers.
 * Inherently multi-threaded via Tokio's executor.
 * Supports timers and other kinds of asynchronous operation.
 
-The penalty for this is that asynchronous programming can be _hard_. Fortunately Rust has acquired  new `async` and `await` keyword functionality that simplifies the async logic a bit, but it can still get hairy in places.
-
 Tokio provides `tasks` that are scheduled on a thread pool to run in _parallel_. A fundamental design consideration of both the server and client library is that we are _very_ deliberate about when we `spawn` a task, and when we just await multiple futures concurrently using `select` or `join`.
 
 In general, there should be a _very_ good reason to `spawn` by default, and we _never_ spawn tasks that we do not somehow monitor.
@@ -254,8 +224,8 @@ The server has a very different approach to this, instead using a pattern common
 
 ## Major 3rd party dependencies
 
-* log - for logging / auditing
-* serde, server_yaml - for processing config files
+* tracing - for logging / auditing
+* serde, yaml_serde - for processing config files
 * struson - for streamed JSON processing.
 * clap - used by sample apps & certificate creator for command line argument processing
 * byteorder - for serializing values with the proper endian-ness

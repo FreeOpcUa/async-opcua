@@ -1,49 +1,77 @@
 # Client
 
-_Work in progress_
-
 This is a small tutorial for using the OPC UA client library. It will assume you are familiar with OPC UA,
 Rust and tools such as `cargo`.
 
-1. A small overview of OPC UA is [here](./opc_ua_overview.md).
-2. Rust OPC UA's compatibility with the standard is described [here](./compatibility.md). 
+1. A small overview of OPC UA is found [here](./opc_ua_overview.md).
+2. `async-opcua`'s compatibility with the standard is described [here](./compatibility.md). 
 
-### Introducing the OPC UA Client API
+## Life Cycle
 
-The OPC UA for Rust client API supports calls for OPC UA services. Whether the server you are calling implements them is another matter but
- you can call them.
- 
- For the most part it is synchronous - you call the function and it waits for the server to respond or a timeout to happen. Each function call returns a
- `Result` either containing the response to the call, or a status code.
+The first thing you will need is a `Client`, which serves as a container for configuration, and a high-level utility for creating sessions and doing one-off operations such as reading endpoints from OPC-UA servers.
 
-Data change notifications are asynchronous. When you create a subscription you supply a callback. The client
- API will automatically begin sending publish requests to the server on your behalf and will call
-your callback when a publish response contains notifications. 
+To get a client, you should use the `ClientBuilder`, for example:
 
-Clients generally require some knowledge of the server you are calling. You need to know its
-ip address, port, endpoints, security policy and also what services it supports. The client API provides
-different ways to connect to servers, by configuration file or ad hoc connections. 
+```rust
+let mut client = ClientBuilder::new()
+    .application_name("My First Client")
+    .application_uri("urn:MyFirstClient")
+    .create_sample_keypair(true)
+    .trust_server_certs(false)
+    .session_retry_limit(3)
+    .client()?;
+```
 
-In this sample, we're going to write a simple client that connects to the 
-`opcua/samples/simple-server`, subscribes to some values and prints them out as they change. 
+You may also load configuration from a yaml config file, see `samples/client.conf`.
 
-If you want to see a finished version of this, look at `opcua/samples/simple-client`.
+Next you will need to connect to a server. There are many different ways to do this. The following is a non-exhaustive list:
 
-### Life cycle
+ - Use one of the `connect_*` endpoints on `Client`, such as `connect_to_matching_endpoint` which attempts to find an endpoint with the given policy, URL, mode and identity token, or `connect_to_endpoint_directly` which skips listing endpoints and connects directly. You may also set endpoints in config and connect to one of those.
+ - Use the session builder, `client.session_builder()` to customize the selection, including connecting to the endpoint with the highest available security.
 
-From a coding perspective a typical use would be this:
+```rust
+let (session, event_loop) client.session_builder()
+    .with_endpoints(client.get_server_endpoints_from_url("opc.tcp://some-server:62546").await?)
+    .user_identity_token(IdentityToken::new_user_name(username, password))
+    .connect_to_best_endpoint(true)
+    .build(client.certificate_store().clone())?;
+```
 
-1. Create a `Client`. The easiest way is with a `ClientBuilder`.
-2. Create a `Session` and `SessionEventLoop` from a server endpoint.
-3. Begin polling the event loop, either in a tokio `Task` or in a `select!` block.
-4. Wait for the event loop to connect to the server.
-5. Call functions on the session which make requests to the server, e.g. read a value, or monitor items
-6. Run in a loop doing 5 repeatedly or exit
+Either way, once you provide a selected endpoint, either after listing them from the server or by obtaining it in some other way, you immediately get an `Arc<Session>` and a `SessionEventLoop`. To be able to do anything you need to drive the event loop:
 
-Most of the housekeeping and detail is handled by the API. You just need to point the client
-at the server, and set things up before calling stuff on the session.
- 
-## Create a simple project
+```rust
+// Spawn the event loop on a tokio task.
+event_loop.spawn();
+```
+
+The easiest way to do so is to spawn it on a task, but you may also drive it in a `select!` loop. In this case you need to be very careful to not block the event loop waiting for a response, for example the following will deadlock:
+
+```rust
+// Do not do this!
+let mut evt_loop_fut = pin!(event_loop.run());
+loop {
+    select! {
+        _ = &mut evt_loop_fut => {},
+        _ = tokio::time::sleep(Duration::from_sec(1)) => {
+            let val = session.read(&[id], TimestampsToReturn::Both, 0.0).await?;
+        }
+    }
+}
+```
+
+This deadlocks until an outer timeout because when the `read` call is being executed, nothing is polling the event loop future, so nothing is sending the `Read` request or listening for a response.
+
+In general, avoid the `select!` pattern unless you know what you're doing. The main advantage is that it allows for backpressure, since if you receive and process messages from subscriptions in the same select loop as the event loop future, you will automatically suspend the event loop if the machine is overloaded with work trying to process the last batch of messages. This backpressure flows all the way to the server, where eventually, if a server is producing more messages than the client can handle, queues start to overflow.
+
+Once you have a client, and are polling the event loop, the session will try to connect to the server. Note that until `session.wait_for_connection()` returns `true`, the session isn't actually connected, and in fact the configuration may not be valid at all so there's no guarantee the connection will succeed. The session will keep trying until it exhausts it's attempts.
+
+Once `wait_for_connection` returns `true`, we have an authenticated session on the server and may use the session to call services on the server.
+
+## Example
+
+The following is an end-to-end example of creating an OPC-UA client that can connect to the `simple-server` example.
+
+### Create a simple project
 
 We're going to start with a blank project. 
 
@@ -72,11 +100,9 @@ There are three ways we can create one.
 2. Externally by loading a a configuration file.
 3. Hybrid approach, load some defaults from a configuration file and override them from a `ClientBuilder`.
 
-We'll use a pure `ClientBuilder` approach below because it's the simplest to understand without worrying about
-file paths or file formats.
+We'll use a pure `ClientBuilder` approach below because it's the simplest to understand without worrying about file paths or file formats.
 
-A builder pattern in Rust consists of a number of configuration calls chained together that eventually yield the
-object we are building.
+A builder pattern in Rust consists of a number of configuration calls chained together that eventually yield the object we are building.
 
 ```rust
 use opcua::client::prelude::*;
@@ -103,28 +129,20 @@ So here we use `ClientBuilder` to construct a `Client` that will:
 
 ### Security
 
-Security is an important feature of OPC UA. Because the builder has called `create_sample_keypair(true)` 
-it will automatically create a self-signed private key and public cert if the files do not already exist. If 
-we did not set this line then something else would have to install a key & cert, e.g. an external script.
+Security is an important feature of OPC UA. Because the builder has called `create_sample_keypair(true)`  it will automatically create a self-signed private key and public cert if the files do not already exist. If  we did not set this line then something else would have to create the key-pair, for example an external script.
 
-But as it is set, the first time it starts it will create a directory called `./pki` (relative to
-the working directory) and create a private key and public certificate files.
+But as it is set, the first time it starts it will create a directory called `./pki` (relative to the working directory) and create a private key and public certificate files.
 
 ```
 ./pki/own/cert.der
 ./pki/private/private.pem
 ```
 
-These files are X509 (`cert.der`) and private key (`private.pem`) files respectively. The X509 is a certificate
-containing information about the client "My First Client" and the
-public key. The private key is just the private key.
+These files are X509 (`cert.der`) and private key (`private.pem`) files respectively. The X509 is a certificate containing information about the client "My First Client" and the public key.
 
-For security purposes, clients are required to trust server certificates (and servers are 
-required to trust clients), but for demo purposes we've told the client to automatically
-trust the server by calling `trust_server_certs(true)`. When this setting is true, the client will
-automatically trust the server regardless of the key it presents.
+For security purposes, clients are required to trust server certificates (and servers are  required to trust clients), but for demo purposes we've told the client to automatically trust the server by calling `trust_server_certs(true)`. When this setting is true, the client will automatically trust the server regardless of the key it presents.
 
-In production you should NOT disable the trust checks.
+In production this mechanism should probably not be disabled on untrusted networks, as it could allow for a man-in-the-middle attack.
 
 When we connect to a server for the first you will see some more entries added under `./pki` resembling this:
 
@@ -133,36 +151,23 @@ When we connect to a server for the first you will see some more entries added u
 ./pki/trusted/ServerFoo [f5baa2ed3896ef3048a148ea69a516a92a222fcc].der
 ```
 
-The server's .der file was automatically stored in `./pki/trusted` because we told the client to automatically
-trust the server. The name of this file is derived from information in the certificate and its thumbprint
-to make a unique file. 
+The server's .der file was automatically stored in `./pki/trusted` because we told the client to automatically trust the server. The name of this file is derived from information in the certificate and its thumbprint to make a unique file. 
 
-If we had told the client not to trust the server, the cert would have appeared
-under `/pki/rejected` and we would need to move it manually into the `/pki/trusted` folder. This
-is what you should do in production.
+If we had told the client not to trust the server, the cert would have appeared under `/pki/rejected` and we would need to move it manually into the `/pki/trusted` folder.
+
+It is possible to automate this process to some extent by creating a custom certificate store validator, to for example validate the issuer chain of the server certificate.
 
 #### Make your server trust your client
 
-Even though we have told the client to automatically trust the server, it does not mean the server will trust the client.
-Both will need to trust on another for the handshake to succeed. Therefore the next step is make the server trust the
-client.
+Even though we have told the client to automatically trust the server, it does not mean the server will trust the client. Similarly to the client, the server will also need to trust the clients application certificate.
 
-Refer to the documentation in your server to see how to do this. In many OPC UA servers this will involve moving
-the client's cert from a `/rejected` to a `/trusted` folder much as you did in OPC UA for Rust. Other servers may
-require you do this some other way, e.g. through a web interface or configuration.
+Refer to the documentation in your server to see how to do this. In many OPC UA servers this will involve moving the client's cert from a `/rejected` to a `/trusted` folder like we did for the client. Some servers may require you do this some other way, e.g. through a web interface or configuration.
 
 ### Retry policy
 
-We also set a retry policy, so that if the client cannot connect to the server or is disconnected from the server, 
-it will try to connect up to 3 times before giving up. If a connection succeeds the retry counter is reset so it's
-3 tries for any one reconnection attempt, not total. Setting the limit to -1 would retry continuously forever.
+We also set a retry policy, so that if the client cannot connect to the server or is disconnected from the server, it will try to connect up to 3 times before giving up. If a connection succeeds the retry counter is reset so it's 3 tries for any one reconnection attempt, not total. Setting the limit to -1 would retry continuously forever.
 
-There are also settings to control the retry reconnection rate, i.e. the interval to wait from one failed
-attempt to the next. It is not advisable to make retries too fast.
-
-### Create the Client   
-
-Finally we called `client()` to produce a `Client`. Now we have a client we can start calling it.
+There are also settings to control the retry reconnection rate, i.e. the interval to wait from one failed attempt to the next. It is not advisable to make retries too fast.
 
 ## Connect to a server
 
@@ -205,8 +210,7 @@ async fn main() {
 }
 ```
 
-This command asks the API to connect to the server `opc.tcp://localhost:4855/` with a security policy / message mode
-of None / None, and to connect as an anonymous user.
+This command asks the API to connect to the server `opc.tcp://localhost:4855/` with a security policy / message mode of None / None, and to connect as an anonymous user.
 
 Note that this does not connect to the server, only identify a server endpoint to connect to and create the necessary types to manage that connection.
 
@@ -218,18 +222,13 @@ Once `wait_for_connection` returns, if the event loop has not terminated, we hav
 
 ## Calling the server
 
-Once we have a session we can ask the server to do things by sending requests to it. Requests correspond to services
-implemented by the server. Each request is answered by a response containing the answer, or a service fault if the 
-service is in error.
+Once we have a session we can ask the server to do things by sending requests to it. Requests correspond to services implemented by the server. Each request is answered by a response containing the answer, or a service fault if the call failed.
 
 The API is asynchronous, and only requires a shared reference to the session. This means that you can make multiple independent requests concurrently. The session only keeps a single connection to the server, but OPC-UA supports _pipelining_ meaning that you can send several requests to the server at the same time, then receive them out of order.
 
 ### Calling a service
 
-Each service call in the server has a corresponding client side function. For example to create a subscription there
-is a `create_subscription()` function in the client's `Session`. When this is called, the API will fill in a
-`CreateSubscriptionRequest` message, send it to the server, wait for the corresponding `CreateSubscriptionResponse`
-and return from the call with the contents of the response.
+Each service call in the server has a corresponding client side function. For example to create a subscription there is a `create_subscription()` function in the client's `Session`. When this is called, the API will fill in a `CreateSubscriptionRequest` message, send it to the server, wait for the corresponding `CreateSubscriptionResponse` and return from the call with the contents of the response.
 
 Here is code that creates a subscription and adds a monitored item to the subscription.
 
@@ -260,7 +259,7 @@ You can watch these events yourself by using `event_loop.enter`, which returns a
 
 tokio::task::spawn(async move {
     // Using `next` requires the futures_util package.
-    while let Some(evt) = event_loop.next() {
+    while let Some(evt) = event_loop.next().await {
         match evt {
             Ok(SessionPollResult::ConnectionLost(status)) => { /* connection lost */ },
             Ok(SessionPollResult::Reconnected(mode)) => { /* connection established */ },
@@ -275,5 +274,4 @@ tokio::task::spawn(async move {
 
 ## That's it
 
-Now you have created a simple client application. Look at the client examples under `samples`,
-starting with `simple-client` for a very basic client.
+Now you have created a simple client application. Look at the client examples under `samples`, starting with `simple-client` for a very basic client.

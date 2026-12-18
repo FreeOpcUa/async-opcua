@@ -40,4 +40,4 @@ x509-cert = { workspace = true }
 spki = { workspace = true }
 
 [dev-dependencies]
-tempdir = "0.3"
+tempfile = { workspace = true }

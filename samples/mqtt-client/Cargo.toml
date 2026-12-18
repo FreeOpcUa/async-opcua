@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 pico-args = "0.5"
-rumqttc = "0.25"
+rumqttc-next = "0.34.0"
 tokio = { workspace = true }
 env_logger = { workspace = true }
 

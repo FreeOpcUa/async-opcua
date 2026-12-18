@@ -205,7 +205,7 @@ fn test_and_reject_application_instance_cert() {
 
 #[test]
 fn rejected_folder_is_limited() {
-    let tmp_dir = tempdir::TempDir::new("pki").unwrap();
+    let tmp_dir = tempfile::TempDir::new().unwrap();
     let cert_store = CertificateStore::new(
         tmp_dir.path(),
         CertificateStoreConfig::default().max_rejected(2),

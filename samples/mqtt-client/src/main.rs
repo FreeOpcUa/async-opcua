@@ -6,7 +6,7 @@
 //! values before exiting.
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use rumqttc::{AsyncClient as MqttClient, MqttOptions, QoS};
+use rumqttc::{AsyncClient as MqttClient, Broker, MqttOptions, PublishOptions};
 
 use opcua::{
     client::{Client, ClientConfig, DataChangeCallback, Session},
@@ -88,9 +88,9 @@ async fn main() -> Result<(), ()> {
     // events that are sent to it.
     let (tx, mut rx) = mpsc::unbounded_channel::<(NodeId, DataValue)>();
     let _mqtt_handle = tokio::task::spawn(async move {
-        let mut mqtt_options = MqttOptions::new("test-id", mqtt_host, mqtt_port);
-        mqtt_options.set_keep_alive(Duration::from_secs(5));
-        let (mqtt_client, mut event_loop) = MqttClient::new(mqtt_options, 10);
+        let mut mqtt_options = MqttOptions::new("test-id", Broker::tcp(mqtt_host, mqtt_port));
+        mqtt_options.set_keep_alive(5);
+        let (mqtt_client, mut event_loop) = MqttClient::builder(mqtt_options).capacity(10).build();
 
         select! {
             _ = event_loop.poll() => {},
@@ -110,7 +110,7 @@ async fn main() -> Result<(), ()> {
                 println!("Publishing {topic} = {value}");
 
                 let value = value.into_bytes();
-                let _ = mqtt_client.publish(topic, QoS::AtLeastOnce, false, value).await;
+                let _ = mqtt_client.publish(topic, value, PublishOptions::at_least_once()).await;
             }
         }
     });

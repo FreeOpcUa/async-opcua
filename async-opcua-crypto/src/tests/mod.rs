@@ -1,4 +1,4 @@
-use tempdir::TempDir;
+use tempfile::TempDir;
 
 use crate::{CertificateStore, CertificateStoreConfig};
 
@@ -11,7 +11,7 @@ const APPLICATION_URI: &str = "urn:testapplication";
 const APPLICATION_HOSTNAME: &str = "testhost";
 
 fn make_certificate_store() -> (TempDir, CertificateStore) {
-    let tmp_dir = TempDir::new("pki").unwrap();
+    let tmp_dir = TempDir::new().unwrap();
     let cert_store = CertificateStore::new(tmp_dir.path(), CertificateStoreConfig::default());
     (tmp_dir, cert_store)
 }

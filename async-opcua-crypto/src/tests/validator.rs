@@ -139,7 +139,7 @@ fn validator_receives_context() {
 
 #[test]
 fn validator_bypasses_pki_dirs() {
-    let tmp_dir = tempdir::TempDir::new("pki").unwrap();
+    let tmp_dir = tempfile::TempDir::new().unwrap();
     let store = CertificateStore::new(
         tmp_dir.path(),
         CertificateStoreConfig::default().certificate_validator(validator(|_, _| Ok(()))),

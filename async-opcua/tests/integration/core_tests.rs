@@ -1166,7 +1166,7 @@ async fn in_memory_client_connects_sign_and_encrypt_without_pki_files() {
         .expect("shared client private key");
     let server_der = std::fs::read("certs/server/cert.der").unwrap();
 
-    let tmp = tempdir::TempDir::new("in-memory-client").unwrap();
+    let tmp = tempfile::TempDir::new().unwrap();
     let pki_dir = tmp.path().join("must-not-exist");
 
     let seen: SeenUsages = Arc::default();

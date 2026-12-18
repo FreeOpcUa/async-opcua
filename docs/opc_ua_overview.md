@@ -37,7 +37,7 @@ All communication between the client and server are via a transport, of which th
 - HTTPS binary
 - HTTPS XML SOAP
 
-Not all implementations support all 3 protocols. For example Rust OPC UA only supports OPC UA TCP binary.
+Not all implementations support all 3 protocols. For example `async-opcua` only supports OPC UA TCP binary, for the time being.
 
 ## User identities
 

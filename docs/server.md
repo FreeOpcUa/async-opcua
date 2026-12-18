@@ -158,32 +158,9 @@ fn main() {
 }
 ```
 
-Alternatively, let's say you use a configuration file, but how do you create it when one isn't there? Well your code logic could test if the file can load, and if it doesn't, could create the default one with a `ServerBuilder`.
-
-```rust
-#[tokio::main]
-async fn main() {
-    let server_config_path = "./myserver.conf";
-    let server_config = if let Ok(server_config) = ServerConfig::load(&PathBuf::from(server_config_path)) {
-        server_config
-    }
-    else {
-        let server_config = ServerBuilder::new()
-            .application_name("Server Name")
-            .application_uri("urn:server_uri")
-            //... Lines deleted
-            .config();
-        // Now we save it so its there next time
-        server_config.save(server_config_path);
-        server_config
-    }
-    let mut server = Server::new(server_config);
-}
-```
-
 ##### Variable expansion in the config file
 
-**Note**: environment variable expansion is opt-in: you can enable it by passing `--features env_expansion` to `cargo build`.
+**Note**: environment variable expansion is opt-in: you can enable it by enabling the `env_expansion` feature.
 
 The `.conf` file supports basic environment variable expansion. Both `$VARIABLE` and `${VARIABLE}` syntax are supported and interpolated into the values provided by the environment variables. If no environment variable with that name is set, loading the config file errors.
 
@@ -304,10 +281,6 @@ async fn main() {
     server.run().await.unwrap();
 }
 ```
-
-## Logging
-
-OPC UA for Rust provides an extensive amount of logging at error, warn, info, debug and trace levels. All this is via the standard [log](https://docs.rs/log/0.4.8/log/) facade so choose which logging implementation you want to capture information. See the link for implementations that you can use.
 
 ### Console logging
 

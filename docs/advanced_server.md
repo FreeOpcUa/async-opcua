@@ -23,7 +23,12 @@ let thing = {
 my_future().await
 ```
 
-If you _must_ hold a lock over an await point, or if you need to hold the lock for a long time waiting for some external event (in which case there really should be an await point involved), then you should use async locks from `tokio`.
+If you _must_ hold a lock over an await point, or if you need to hold the lock for a long time waiting for some external event (in which case there really should be an await point involved), then you should use some form of async lock.
+
+Due to the abundance of locks in the library, we provide a few macros to help debug them `trace_lock`, `trace_read_lock`, and `trace_write_lock`.
+
+Set the `OPCUA_TRACE_LOCKS` environment variable to log all locks and unlocks at `trace` level to tracing, which you can capture with a logger. Note that we only check this enviroment variable once.
+
 
 ## AuthManager
 
@@ -101,7 +106,7 @@ For an example of how to use the `InMemoryNodeManager`, have a look at the [`Cor
 
 ## NodeManager trait
 
-The next step up when it comes to customizability is implemening the `NodeManager` trait directly. This lets you present a _dynamic_ set of nodes that are not stored in memory. This is required if you, for example, want to create an OPC-UA server that keeps its nodes in a local database.
+The next step up when it comes to customizability is implemening the `NodeManager` trait directly. This lets you present a _dynamic_ set of nodes that are not stored in memory. This is required if you, for example, want to create an OPC-UA server that keeps its nodes in a database.
 
 ```rust
 pub struct MyNodeManager {

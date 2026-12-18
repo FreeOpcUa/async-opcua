@@ -2,7 +2,7 @@
 
 ## OPC UA Binary Transport Protocol
 
-This implementation supports the `opc.tcp://` binary protocol. Binary over `https://` is not supported although it is conceivable that it could be supported.
+This implementation supports the `opc.tcp://` binary protocol. Binary over `https://` is not supported although it is conceivable that it could be in the future.
 
 We support both the JSON and XML encodings on a type level, but we do not support it on the transport level, though this _could_ be supported. Generally, the XML support is mostly for loading the many XML files and values OPC-UA produces, and the JSON support is useful for exporting arbitrary OPC-UA data.
 
@@ -89,8 +89,7 @@ The client supports every OPC-UA service, though note that the ones that we don'
 
 ## Configuration
 
-Server and client can be configured programmatically via a builder or by configuration file. See 
-the `samples/` folder for examples of client and server side configuration. 
+Server and client can be configured programmatically via a builder or by configuration file. See  the `samples/` folder for examples of client and server side configuration. 
 
 The config files are specified in YAML but this is controlled via serde so the format is not hard-coded.
 
@@ -122,11 +121,7 @@ The server and client support the following user identity tokens
 
 ## Crypto
 
-OPC UA for Rust uses cryptographic algorithms for signing, verifying, encrypting and decrypting data. In addition it creates, loads and saves certificates and keys.
-
-OpenSSL is used for encryption although it would be nice to go to a pure Rust implementation assuming a crate delivers everything required. The crypto+OpenSSL code is isolated in an `async-opcua-crypto` crate.
-
-You must read the [setup](./setup.md) to configure OpenSSL for your environment.
+We currently rely on [RustCrypto](https://github.com/rustcrypto) for all our cryptography. Some of these libraries have been independently audited, though not all, and this library has not been audited or certified.
 
 ### Certificate pki structure
 
@@ -147,17 +142,15 @@ pki/
 For encrypted connections the following applies:
 
 * The server will reject the first connection from an unrecognized client. It will create a file representing the cert in its the `pki/rejected/` folder and you, the administrator must move the cert to the `trusted/` folder to permit connections from that client in future.
-    * NOTE: Signed certificates are not supported at this time. Potentially a cert signed with a trusted CA could be automatically moved to the `trusted/` folder.
 * Likewise, the client shall reject unrecognized servers in the same fashion, and the cert must be moved from the `rejected/` to `trusted/` folder for connection to succeed.
-* Servers that register with a discovery server may find the discovery server rejects their registration attempts if the cert is unrecognized. In that case you must move your server's cert from discovery server's  `rejected` to its ``trusted` folder, wherever that may be. e.g. on Windows it is under `C:\ProgramData\OPC Foundation\UA\Discovery\pki`
+* Servers that register with a discovery server may find the discovery server rejects their registration attempts if the cert is unrecognized. In that case you must move your server's cert from discovery server's  `rejected` to its ``trusted` folder, wherever that may be.
 
 There are switches in config that can be used to change the folder that certs are stored and to modify
 the trust model.
 
 ### Certificate creator tool
 
-The `tools/certificate-creator` tool will create a demo public self-signed cert and private key. 
-It can be built from source, or the crate:
+The `tools/certificate-creator` tool will create a self-signed cert and private key.  It can be built from source, or the crate:
 
 ```bash
 $ cargo install --force async-opcua-certificate-creator
@@ -169,5 +162,4 @@ A minimal usage might be something like this inside samples/simple-client and/or
 $ async-opcua-certificate-creator --pkipath ./pki
 ```
 
-A full list of arguments can be obtained by ```--help``` and you are advised to set fields such
-as expiration length, description, country code etc to your requirements.
+A full list of arguments can be obtained by ```--help``` and you are advised to set fields such as expiration length, description, country code etc to your requirements.

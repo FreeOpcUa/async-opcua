@@ -24,6 +24,7 @@ The crypto functionality is contained in the `async-opcua-crypto` crate that bot
 * [`rsa`](https://docs.rs/rsa/latest/rsa/) for RSA encryption.
 * [`rand`](https://docs.rs/rand/latest/rand/) for cryptographically secure random numbers.
 * [`x509-cert`](https://docs.rs/x509-cert/latest/x509_cert/) for tools for working with X509 certificates.
+* [`spki`](https://docs.rs/spki/latest/spki/) subject public key info, more tools for X509 certificates.
 
 ## Security Profiles
 
@@ -39,7 +40,9 @@ It also supports these OPC UA 1.04 policies.
 * Aes128-Sha256-RsaOaep - AES-128 / SHA-256 / RSA-OAEP (a replacement for Basic128Rsa15 with stronger hash & padding)
 * Aes256-Sha256-RsaPss - AES256 / SHA-256 / RSA-OAEP with RSA-PSS for signature algorithm
 
-OPC UA 1.04 deprecates Basic128Rsa15 and Basic256 due to perceived weaknesses with SHA-1, but they remain supported by the implementation.
+OPC UA 1.04 deprecates Basic128Rsa15 and Basic256 due to weaknesses in SHA-1, but they remain supported by the implementation.
+
+We plan on adding support for new RSA-based policies using ChaCha20Poly1305 as well as ECC-based policies.
 
 ## Hash
 
@@ -50,49 +53,35 @@ Hashing functions are used to produce message authentication codes and for signi
 
 ## Pseudo-random generator
 
-OPC UA for Rust creates nonces through a secure random function provided by OpenSSL. OpenSSL in turn utilizes 
-functions provided by the operating system that ensure sufficient entropy in their result. This is encapsulated by a
-couple of functions:
-
-* `rand::bytes()` fills a buffer with random values
-* `rand::byte_string()` returns a `ByteString` with the number of bytes.
+OPC UA for Rust creates nonces through a secure random function provided by OpenSSL. OpenSSL in turn utilizes functions provided by the operating system that ensure sufficient entropy in their result.
 
 ## Key derivation
 
-Client and server derive session keys and initialization vectors by exchanging and feeding nonces
-into a pseudo random function that generates a key that allows each to talk with the other.
+Client and server derive session keys and initialization vectors by exchanging and feeding nonces into a pseudo random function that generates a key that allows each to talk with the other.
 
 * P_SHA-1 or P_SHA-256 via `hash::p_sha()` are used as pseudo random functions depending on security policy.
 
 ## Signing / Verification functions
 
-Messages are signed / verified using a hash based message authentication code (HMAC) using either SHA-1 or SHA-256 according
-to the security policy.
+Messages are signed / verified using a hash based message authentication code (HMAC) using either SHA-1 or SHA-256 according to the security policy.
 
 * HMAC_SHA1 - via `sha1::Sha1` and `hmac::Hmac`
 * HMAC_SHA256 - via `sha2::Sha256` and `hmac::Hmac`
 
 ## Symmetric ciphers
 
-Symmetric encryption uses AES with cipher-block-chaining and a key size according to the security policy.
-CBC means each block is XOR'd with the previous block prior to encryption while the first block is made unique 
-with an initialization vector that was created during key derivation.
+Symmetric encryption uses AES with cipher-block-chaining and a key size according to the security policy. CBC means each block is XOR'd with the previous block prior to encryption while the first block is made unique with an initialization vector that was created during key derivation.
 
 * AES_128_CBC - via `AesKey`
 * AES_256_CBC - via `AesKey`
 
 ## Asymmetric ciphers
 
-Public / private keys are used for asymmetric encryption at a variety of key lengths especially during the handshake 
-before symmetric encryption kicks in, but also when passing encrypted user-name password identity tokens to the server. 
+Public / private keys are used for asymmetric encryption at a variety of key lengths especially during the handshake before symmetric encryption kicks in, but also when passing encrypted user-name password identity tokens to the server. 
 
-OPC UA for Rust doesn't enforce a minimum key length although the OPC UA Specification refers to NIST when it suggests
-no less than 1024 bits for the Basic128Rsa15 profile and 2048 bits or more for other profiles. It also recommends
-that a key length of < 2048 bits be deprecated.
+`async-opcua` doesn't enforce a minimum key length although the OPC UA Specification refers to NIST when it suggests no less than 1024 bits for the Basic128Rsa15 profile and 2048 bits or more for other profiles. It also recommends that a key length of < 2048 bits be deprecated.
 
 Private keys are stored in PEM and public certs are stored on disk in DER format and loaded into memory when required.
-
-NOTE: Future impls may favour .pem for both certs & keys to allow for chained signing of certificates.
 
 ### Padding
 
@@ -116,11 +105,6 @@ The biggest difficulty with OPC UA is that it needs the ability to:
 * Create self-signed certificates (via the `certificate-creator` tool)
 * Save/read ASCII armoured (PEM) certificate (and private key) from a buffer
 * Verify a certificate's signature and contents (e.g. validity dates)
-
-Future versions of the crate might also want to:
-
-* Check the certificate's signing chain.
-* Maintain a trust store or folder where trusted root signing keys can be stored.
 
 ### X509 Fields
 

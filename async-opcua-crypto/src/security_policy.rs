@@ -13,7 +13,7 @@ use opcua_types::{constants, ByteString, Error};
 
 use crate::{
     policy::{PaddingInfo, SecureChannelRole, SecurityPolicyImpl},
-    PrivateKey, PublicKey,
+    EncryptionState, PrivateKey, PublicKey,
 };
 
 use super::random;
@@ -259,14 +259,14 @@ impl SecurityPolicy {
     }
 
     /// Get information about message padding for symmetric encryption using this policy.
-    pub fn symmetric_padding_info(&self) -> PaddingInfo {
+    pub fn symmetric_padding_info(&self) -> Option<PaddingInfo> {
         call_with_policy!(self, |T| { T::symmetric_padding_info() })
     }
 
     /// Get information about message padding for asymmetric encryption using this policy,
     /// requires the public key of the receiver.
-    pub fn asymmetric_padding_info(&self, remote_key: &PublicKey) -> PaddingInfo {
-        call_with_policy!(self, |T| { T::asymmetric_padding_info(remote_key) })
+    pub fn asymmetric_padding_info(&self, remote_key_size: usize) -> Option<PaddingInfo> {
+        call_with_policy!(self, |T| { T::asymmetric_padding_info(remote_key_size) })
     }
 
     /// Calculate the size of the cipher text for asymmetric encryption.
@@ -289,6 +289,18 @@ impl SecurityPolicy {
         })
     }
 
+    /// Sign and encrypt the message in `state`. Returns the encrypted size.
+    pub fn asymmetric_sign_and_encrypt(
+        &self,
+        own_private_key: &PrivateKey,
+        remote_public_key: &PublicKey,
+        state: &mut EncryptionState<'_>,
+    ) -> Result<usize, Error> {
+        call_with_policy!(self, |T| {
+            T::asymmetric_sign_and_encrypt(own_private_key, remote_public_key, state)
+        })
+    }
+
     /// Decrypts a message whose thumbprint matches the x509 cert and private key pair.
     ///
     /// Returns the number of decrypted bytes
@@ -308,10 +320,9 @@ impl SecurityPolicy {
     pub fn symmetric_sign(
         &self,
         keys: &AesDerivedKeys,
-        data: &[u8],
-        signature: &mut [u8],
+        state: &mut EncryptionState<'_>,
     ) -> Result<(), Error> {
-        call_with_policy!(self, |T| { T::symmetric_sign(keys, data, signature) })
+        call_with_policy!(self, |T| { T::symmetric_sign(keys, state) })
     }
 
     /// Verify the signature of a data block using the supplied symmetric key.
@@ -327,13 +338,12 @@ impl SecurityPolicy {
     }
 
     /// Encrypt the supplied data using the supplied key storing the result in the destination.
-    pub fn symmetric_encrypt(
+    pub fn symmetric_sign_and_encrypt(
         &self,
         keys: &AesDerivedKeys,
-        src: &[u8],
-        dst: &mut [u8],
+        state: &mut EncryptionState<'_>,
     ) -> Result<usize, Error> {
-        call_with_policy!(self, |T| { T::symmetric_encrypt(keys, src, dst) })
+        call_with_policy!(self, |T| { T::symmetric_sign_and_encrypt(keys, state) })
     }
 
     /// Decrypts the supplied data using the supplied key storing the result in the destination.

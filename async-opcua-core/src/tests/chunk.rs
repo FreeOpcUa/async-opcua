@@ -1,6 +1,6 @@
 use std::io::{Cursor, Write};
 
-use opcua_crypto::SecureChannelRole;
+use opcua_crypto::{EncryptionState, SecureChannelRole, MESSAGE_SIZE_OFFSET};
 use opcua_types::{
     BinaryDecodable, ByteString, DataValue, DateTime, DecodingOptions, DiagnosticBits,
     ExtensionObject, MessageSecurityMode, NodeId, OpenSecureChannelRequest, ReadResponse,
@@ -511,11 +511,14 @@ fn security_policy_symmetric_encrypt_decrypt() {
         SecurityPolicy::Basic128Rsa15,
     );
 
-    let mut src = vec![0u8; 100];
+    // 20 bytes of headers and 60 bytes of body, plus 20 bytes for the signature.
+    let src = vec![0u8; 80];
     let mut dst = vec![0u8; 200];
 
+    let mut state = EncryptionState::new(&src, &mut dst, 20, 20, None).unwrap();
+
     let encrypted_len = secure_channel1
-        .symmetric_sign_and_encrypt(&mut src, 0..80, 20..100, &mut dst)
+        .symmetric_sign_and_encrypt(&mut state)
         .unwrap();
     assert_eq!(encrypted_len, 100);
 
@@ -526,8 +529,11 @@ fn security_policy_symmetric_encrypt_decrypt() {
     // End is at 100 - signature (20) - 1
     assert_eq!(decrypted_len, 79);
 
-    // Compare the data, not the signature
-    assert_eq!(&src[..80], &src2[..80]);
+    // Compare the data, not the signature. The message size in the header has been set to
+    // the size of the chunk as sent.
+    let mut expected = src.clone();
+    expected[MESSAGE_SIZE_OFFSET..MESSAGE_SIZE_OFFSET + 4].copy_from_slice(&100u32.to_le_bytes());
+    assert_eq!(&expected[..80], &src2[..80]);
 }
 
 // Turns hex string to array bytes. Function was extracted & adapted from the deprecated

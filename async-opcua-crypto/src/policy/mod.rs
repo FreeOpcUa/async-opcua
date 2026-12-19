@@ -7,7 +7,7 @@ pub use aes::AesDerivedKeys;
 
 use crate::{
     aes::key_exchange::{KeyExchange, NoneKeyExchange},
-    PrivateKey, PublicKey,
+    EncryptionState, PrivateKey, PublicKey,
 };
 
 /// Information about padding given by the policy.
@@ -82,9 +82,9 @@ pub(crate) trait SecurityPolicyImpl {
     /// Get the secure channel nonce length used by this policy.
     fn nonce_length() -> usize;
 
-    fn symmetric_padding_info() -> PaddingInfo;
+    fn symmetric_padding_info() -> Option<PaddingInfo>;
 
-    fn asymmetric_padding_info(remote_key: &Self::TPublicKey) -> PaddingInfo;
+    fn asymmetric_padding_info(remote_key_size: usize) -> Option<PaddingInfo>;
 
     /// Sign the data in `src` using `key`, writing the output to `signature`.
     fn asymmetric_sign(
@@ -92,6 +92,35 @@ pub(crate) trait SecurityPolicyImpl {
         src: &[u8],
         signature: &mut [u8],
     ) -> Result<usize, Error>;
+
+    /// Asymmetrically sign and encrypt the data in `state`. Returns the size of the
+    /// encrypted data.
+    fn asymmetric_sign_and_encrypt(
+        own_private_key: &Self::TPrivateKey,
+        remote_public_key: &Self::TPublicKey,
+        state: &mut EncryptionState<'_>,
+    ) -> Result<usize, Error> {
+        // Encryption changes the size of the chunk, and the signature covers the header, so
+        // the header must hold the encrypted size before signing.
+        let cipher_text_size =
+            Self::calculate_cipher_text_size(state.encrypted_data_length(), remote_public_key);
+        state.set_message_size(state.header_size() + cipher_text_size)?;
+
+        let (sign_src, sign_dst) = state.buffers_for_signing();
+        Self::asymmetric_sign(own_private_key, sign_src, sign_dst)?;
+
+        let (encrypt_src, encrypt_dst) = state.buffers_for_encryption();
+        let encrypted_size = Self::asymmetric_encrypt(remote_public_key, encrypt_src, encrypt_dst)?;
+        if encrypted_size != cipher_text_size {
+            return Err(Error::new(
+                StatusCode::BadInternalError,
+                format!(
+                    "Encrypted size {encrypted_size} does not match the calculated cipher text size {cipher_text_size}"
+                ),
+            ));
+        }
+        Ok(encrypted_size)
+    }
 
     /// Verify that the data in `src` was signed using the private key for `key`.
     fn asymmetric_verify_signature(
@@ -120,11 +149,7 @@ pub(crate) trait SecurityPolicyImpl {
 
     /// Sign the data in `data` using the signing key in `keys`, writing the result to
     /// `signature`.
-    fn symmetric_sign(
-        keys: &AesDerivedKeys,
-        data: &[u8],
-        signature: &mut [u8],
-    ) -> Result<(), Error>;
+    fn symmetric_sign(keys: &AesDerivedKeys, state: &mut EncryptionState<'_>) -> Result<(), Error>;
 
     /// Verify that the data in `data` was signed using `keys`.
     fn symmetric_verify_signature(
@@ -133,9 +158,11 @@ pub(crate) trait SecurityPolicyImpl {
         signature: &[u8],
     ) -> Result<(), Error>;
 
-    /// Encrypt the data in `src` using `keys`, writing the result to `dst`.
-    fn symmetric_encrypt(keys: &AesDerivedKeys, src: &[u8], dst: &mut [u8])
-        -> Result<usize, Error>;
+    /// Sign and encrypt the data in `state` using `keys`.
+    fn symmetric_sign_and_encrypt(
+        keys: &AesDerivedKeys,
+        state: &mut EncryptionState<'_>,
+    ) -> Result<usize, Error>;
 
     /// Decrypt the data in `src` using `keys`, writing the result to `dst`.
     fn symmetric_decrypt(keys: &AesDerivedKeys, src: &[u8], dst: &mut [u8])
@@ -199,18 +226,12 @@ impl SecurityPolicyImpl for NonePolicy {
         1
     }
 
-    fn asymmetric_padding_info(_remote_key: &Self::TPublicKey) -> PaddingInfo {
-        PaddingInfo {
-            block_size: 0,
-            minimum_padding: 0,
-        }
+    fn asymmetric_padding_info(_remote_key_size: usize) -> Option<PaddingInfo> {
+        None
     }
 
-    fn symmetric_padding_info() -> PaddingInfo {
-        PaddingInfo {
-            block_size: 0,
-            minimum_padding: 0,
-        }
+    fn symmetric_padding_info() -> Option<PaddingInfo> {
+        None
     }
 
     fn is_valid_key_length(_length: usize) -> bool {
@@ -277,10 +298,9 @@ impl SecurityPolicyImpl for NonePolicy {
         ))
     }
 
-    fn symmetric_encrypt(
+    fn symmetric_sign_and_encrypt(
         _keys: &AesDerivedKeys,
-        _src: &[u8],
-        _dst: &mut [u8],
+        _state: &mut EncryptionState<'_>,
     ) -> Result<usize, Error> {
         Err(Error::new(
             StatusCode::BadInternalError,
@@ -290,8 +310,7 @@ impl SecurityPolicyImpl for NonePolicy {
 
     fn symmetric_sign(
         _keys: &AesDerivedKeys,
-        _data: &[u8],
-        _signature: &mut [u8],
+        _state: &mut EncryptionState<'_>,
     ) -> Result<(), Error> {
         Err(Error::new(
             StatusCode::BadInternalError,

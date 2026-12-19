@@ -17,7 +17,7 @@ use tracing::trace;
 use super::{
     message_chunk_info::ChunkInfo,
     secure_channel::SecureChannel,
-    security_header::{SecurityHeader, SequenceHeader},
+    security_header::SequenceHeader,
     tcp_types::{
         CHUNK_FINAL, CHUNK_FINAL_ERROR, CHUNK_INTERMEDIATE, CHUNK_MESSAGE,
         CLOSE_SECURE_CHANNEL_MESSAGE, MIN_CHUNK_SIZE, OPEN_SECURE_CHANNEL_MESSAGE,
@@ -28,7 +28,7 @@ use super::{
 pub const MESSAGE_CHUNK_HEADER_SIZE: usize = 3 + 1 + 4 + 4;
 /// Offset of the MessageSize in chunk headers. This comes after the chunk type and
 /// the is_final flag.
-pub const MESSAGE_SIZE_OFFSET: usize = 3 + 1;
+pub use opcua_crypto::MESSAGE_SIZE_OFFSET;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 /// Type of message chunk.
@@ -293,7 +293,10 @@ impl MessageChunk {
         // Get the encryption block size, and the minimum padding length.
         // The minimum padding depends on the key length.
         let (plain_text_block_size, minimum_padding) =
-            secure_channel.get_padding_block_sizes(&security_header, message_type)?;
+            match secure_channel.get_padding_block_sizes(&security_header, message_type)? {
+                Some(info) => (info.block_size, info.minimum_padding),
+                None => (0, 0),
+            };
 
         // Compute the max chunk size aligned to an encryption block.
         // When encrypting, the size must be a whole multiple of `plain_text_block_size`,
@@ -367,22 +370,6 @@ impl MessageChunk {
         })?;
         let mut cursor = std::io::Cursor::new(body);
         MessageFinalError::decode(&mut cursor, decoding_options)
-    }
-
-    pub(crate) fn encrypted_data_offset(
-        &self,
-        decoding_options: &DecodingOptions,
-    ) -> EncodingResult<usize> {
-        // Fetch just the encrypted data offset, which may be slightly more efficient than
-        // fetching the entire ChunkInfo struct.
-        let mut stream = Cursor::new(&self.data);
-        let message_header = MessageChunkHeader::decode(&mut stream, decoding_options)?;
-        SecurityHeader::decode_from_stream(
-            &mut stream,
-            message_header.message_type.is_open_secure_channel(),
-            decoding_options,
-        )?;
-        Ok(stream.position() as usize)
     }
 }
 

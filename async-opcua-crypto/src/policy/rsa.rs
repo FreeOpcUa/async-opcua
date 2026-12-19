@@ -13,7 +13,8 @@ use crate::{
         },
         minimum_padding, SecurityPolicyImpl,
     },
-    AesDerivedKeys, KeySize, PaddingInfo, PrivateKey, PublicKey, SecureChannelRole,
+    AesDerivedKeys, EncryptionState, KeySize, PaddingInfo, PrivateKey, PublicKey,
+    SecureChannelRole,
 };
 
 pub(crate) struct RsaPolicy<T> {
@@ -214,18 +215,18 @@ impl<T: RsaSecurityPolicy + 'static> SecurityPolicyImpl for RsaPolicy<T> {
         true
     }
 
-    fn asymmetric_padding_info(remote_key: &Self::TPublicKey) -> PaddingInfo {
-        PaddingInfo {
-            block_size: T::AsymmetricEncryption::get_plaintext_block_size(remote_key.size()),
-            minimum_padding: minimum_padding(remote_key.size()),
-        }
+    fn asymmetric_padding_info(remote_key_size: usize) -> Option<PaddingInfo> {
+        Some(PaddingInfo {
+            block_size: T::AsymmetricEncryption::get_plaintext_block_size(remote_key_size),
+            minimum_padding: minimum_padding(remote_key_size),
+        })
     }
 
-    fn symmetric_padding_info() -> PaddingInfo {
-        PaddingInfo {
+    fn symmetric_padding_info() -> Option<PaddingInfo> {
+        Some(PaddingInfo {
             block_size: Self::plain_text_block_size(),
             minimum_padding: minimum_padding(T::SymmetricSignature::SIZE),
-        }
+        })
     }
 
     fn asymmetric_sign(
@@ -284,21 +285,25 @@ impl<T: RsaSecurityPolicy + 'static> SecurityPolicyImpl for RsaPolicy<T> {
         T::SymmetricEncryption::decrypt(&keys.encryption_key, src, &keys.initialization_vector, dst)
     }
 
-    fn symmetric_encrypt(
+    fn symmetric_sign_and_encrypt(
         keys: &AesDerivedKeys,
-        src: &[u8],
-        dst: &mut [u8],
+        state: &mut EncryptionState<'_>,
     ) -> Result<usize, Error> {
-        T::SymmetricEncryption::validate_args(src, &keys.initialization_vector, dst)?;
-        T::SymmetricEncryption::encrypt(&keys.encryption_key, src, &keys.initialization_vector, dst)
+        Self::symmetric_sign(keys, state)?;
+
+        let (enc_src, enc_dst) = state.buffers_for_encryption();
+        T::SymmetricEncryption::validate_args(enc_src, &keys.initialization_vector, enc_dst)?;
+        T::SymmetricEncryption::encrypt(
+            &keys.encryption_key,
+            enc_src,
+            &keys.initialization_vector,
+            enc_dst,
+        )
     }
 
-    fn symmetric_sign(
-        keys: &AesDerivedKeys,
-        data: &[u8],
-        signature: &mut [u8],
-    ) -> Result<(), Error> {
-        T::SymmetricSignature::sign(&keys.signing_key, data, signature)
+    fn symmetric_sign(keys: &AesDerivedKeys, state: &mut EncryptionState<'_>) -> Result<(), Error> {
+        let (src, dst) = state.buffers_for_signing();
+        T::SymmetricSignature::sign(&keys.signing_key, src, dst)
     }
 
     fn symmetric_verify_signature(
@@ -475,7 +480,9 @@ impl RsaSecurityPolicy for Basic256 {
 
 #[cfg(test)]
 mod tests {
-    use crate::{random, AesDerivedKeys, AesKey, SecurityPolicy};
+    use crate::{
+        random, AesDerivedKeys, AesKey, EncryptionState, SecurityPolicy, MESSAGE_SIZE_OFFSET,
+    };
 
     #[test]
     fn aes_test() {
@@ -497,32 +504,48 @@ mod tests {
 
         let policy = SecurityPolicy::Basic128Rsa15;
 
-        let plaintext = b"01234567890123450123456789012345";
-        let buf_size = plaintext.len() + policy.plain_block_size();
-        let mut ciphertext = vec![0u8; buf_size];
+        // A chunk is an unencrypted header followed by the message. The encrypted part is the
+        // message and the signature, and CBC needs whole blocks: 28 bytes of message + 20 bytes
+        // of SHA-1 signature = 48 bytes.
+        const HEADER_SIZE: usize = 8;
+        let message = b"0123456789012345012345678901";
+        let signature_size = policy.symmetric_signature_size();
+        assert_eq!(
+            (message.len() + signature_size) % policy.plain_block_size(),
+            0
+        );
+        let mut chunk = vec![0u8; HEADER_SIZE];
+        chunk.extend_from_slice(message);
+        let mut output = vec![0u8; chunk.len() + signature_size + policy.plain_block_size()];
 
-        let ciphertext = {
-            println!(
-                "Plaintext = {}, ciphertext = {}",
-                plaintext.len(),
-                ciphertext.len()
-            );
-            let r = policy.symmetric_encrypt(&keys, plaintext, &mut ciphertext);
-            println!("result = {r:?}");
-            assert!(r.is_ok());
-            &ciphertext[..r.unwrap()]
-        };
+        let mut state =
+            EncryptionState::new(&chunk, &mut output, HEADER_SIZE, signature_size, None).unwrap();
+        // The header now holds the size of the chunk as it will be sent.
+        let header = state.data()[..HEADER_SIZE].to_vec();
+        assert_eq!(
+            &header[MESSAGE_SIZE_OFFSET..],
+            &((HEADER_SIZE + message.len() + signature_size) as u32).to_le_bytes()
+        );
+        let encrypted_size = policy
+            .symmetric_sign_and_encrypt(&keys, &mut state)
+            .unwrap();
+        let ciphertext = &output[HEADER_SIZE..HEADER_SIZE + encrypted_size];
+        assert_eq!(encrypted_size, message.len() + signature_size);
+        assert_ne!(&ciphertext[..message.len()], &message[..]);
 
-        let buf_size = ciphertext.len() + policy.plain_block_size();
-        let mut plaintext2 = vec![0u8; buf_size];
+        let mut decrypted = vec![0u8; ciphertext.len() + policy.plain_block_size()];
+        let decrypted_size = policy
+            .symmetric_decrypt(&keys, ciphertext, &mut decrypted)
+            .unwrap();
+        let decrypted = &decrypted[..decrypted_size];
 
-        let plaintext2 = {
-            let r = policy.symmetric_decrypt(&keys, ciphertext, &mut plaintext2);
-            println!("result = {r:?}");
-            assert!(r.is_ok());
-            &plaintext2[..r.unwrap()]
-        };
-
-        assert_eq!(&plaintext[..], plaintext2);
+        // The message comes back unchanged, followed by a valid signature over the header
+        // and the message.
+        let (decrypted_message, signature) = decrypted.split_at(message.len());
+        assert_eq!(decrypted_message, &message[..]);
+        let signed = [&header[..], decrypted_message].concat();
+        policy
+            .symmetric_verify_signature(&keys, &signed, signature)
+            .unwrap();
     }
 }

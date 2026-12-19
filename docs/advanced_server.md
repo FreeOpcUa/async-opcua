@@ -164,14 +164,14 @@ impl NodeManager for MyNodeManager {
 }
 ```
 
-A node manager with just this will _work_ but it won't actually be able to provide any data or really function at all. Attempts at accessing any of the nodes owned by this node manager will fail.
+A node manager with just this will _work_ but it won't actually be able to provide any data or really do anything at all. Attempts at accessing any of the nodes owned by this node manager will fail.
 
 Typically you want to implement at least a few other methods:
 
  - `read` for fetching attribute values.
  - `browse` for fetching nodes.
  - `resolve_external_references`, this is only needed if you need to handle other node managers returning references to this one.
- - `translate_browse_paths_to_node_ids`, most node managers can implement this by just calling `impl_translate_browse_paths_using_browse`.
+ - `translate_browse_paths_to_node_ids`, most node managers can implement this by just calling `impl_translate_browse_paths_using_browse`. Note that if your browse implemenetation is heavy, this might make translate browse path calls _very_ expensive.
  - `create_monitored_items`, `modify_monitored_items`, `set_monitoring_mode`, and `delete_monitored_items`, if you want to support subscriptions on nodes in this node manager. In this case you will need to handle subscriptions for non-value nodes as well, if you want to support that. Note that if you always call `SubscriptionCache::notify_data_change` when something changes, you don't need to add any methods for managing monitored items.
 
 For a real node manager that implements the `NodeManager` trait directly, see [`DiagnosticsNodeManager`](../async-opcua-server/src/node_manager/memory/diagnostics.rs).

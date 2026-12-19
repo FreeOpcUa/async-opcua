@@ -6,7 +6,7 @@
 
 use std::{
     collections::HashMap,
-    io::{Cursor, Write},
+    io::Cursor,
     ops::{Deref, Range},
     sync::Arc,
     time::Instant,
@@ -17,13 +17,12 @@ use chrono::Duration;
 use tracing::{error, trace};
 
 use opcua_crypto::{
-    AesDerivedKeys, CertificateStore, KeyExchange, KeySize, PrivateKey, PublicKey,
-    SecureChannelRole, SecurityPolicy, X509,
+    AesDerivedKeys, CertificateStore, EncryptionState, KeyExchange, KeySize, PaddingInfo,
+    PrivateKey, PublicKey, SecureChannelRole, SecurityPolicy, X509,
 };
 use opcua_types::{
-    status_code::StatusCode, write_bytes, write_u32, write_u8, ByteString, ChannelSecurityToken,
-    ContextOwned, DateTime, DecodingOptions, Error, MessageSecurityMode, NamespaceMap,
-    SimpleBinaryDecodable,
+    status_code::StatusCode, write_u32, ByteString, ChannelSecurityToken, ContextOwned, DateTime,
+    DecodingOptions, Error, MessageSecurityMode, NamespaceMap, SimpleBinaryDecodable,
 };
 use parking_lot::RwLock;
 
@@ -512,19 +511,22 @@ impl SecureChannel {
         &self,
         security_header: &SecurityHeader,
         message_type: MessageChunkType,
-    ) -> Result<(usize, usize), Error> {
+    ) -> Result<Option<PaddingInfo>, Error> {
         if self.security_policy == SecurityPolicy::None
             || self.security_mode != MessageSecurityMode::SignAndEncrypt
                 && !message_type.is_open_secure_channel()
         {
-            return Ok((0, 0));
+            return Ok(None);
         }
 
         match security_header {
             SecurityHeader::Asymmetric(security_header) => {
                 if security_header.sender_certificate.is_null() {
                     error!("Sender has not supplied a certificate so it is doubtful that this will work");
-                    Ok((self.security_policy.plain_block_size(), 1))
+                    Ok(Some(PaddingInfo {
+                        block_size: self.security_policy.plain_block_size(),
+                        minimum_padding: 1,
+                    }))
                 } else {
                     // Padding requires we look at the remote certificate and security policy
                     let x509 = self.remote_cert().ok_or_else(|| {
@@ -534,103 +536,14 @@ impl SecureChannel {
                         )
                     })?;
                     let pk = x509.public_key()?;
-                    let padding = self.security_policy.asymmetric_padding_info(&pk);
-                    Ok((padding.block_size, padding.minimum_padding))
+                    Ok(self.security_policy.asymmetric_padding_info(pk.size()))
                 }
             }
             SecurityHeader::Symmetric(_) => {
                 // Plain text block size comes from policy
-                let padding = self.security_policy.symmetric_padding_info();
-                Ok((padding.block_size, padding.minimum_padding))
+                Ok(self.security_policy.symmetric_padding_info())
             }
         }
-    }
-
-    /// Calculate the padding size
-    ///
-    /// Padding adds bytes to the body to make it a multiple of the block size so it can be encrypted.
-    fn padding_size(
-        &self,
-        security_header: &SecurityHeader,
-        body_size: usize,
-        signature_size: usize,
-        message_type: MessageChunkType,
-    ) -> Result<(usize, usize), Error> {
-        let (plain_text_block_size, minimum_padding) =
-            self.get_padding_block_sizes(security_header, message_type)?;
-
-        if plain_text_block_size == 0 {
-            return Ok((0, 0));
-        }
-
-        // PaddingSize = PlainTextBlockSize – ((BytesToWrite + SignatureSize + 1) % PlainTextBlockSize);
-        let encrypt_size = 8 + body_size + signature_size + minimum_padding;
-        let padding_size = if !encrypt_size.is_multiple_of(plain_text_block_size) {
-            plain_text_block_size - (encrypt_size % plain_text_block_size)
-        } else {
-            0
-        };
-        trace!("sequence_header(8) + body({}) + signature ({}) = plain text size = {} / with padding {} = {}, plain_text_block_size = {}", body_size, signature_size, encrypt_size, padding_size, encrypt_size + padding_size, plain_text_block_size);
-        Ok((minimum_padding + padding_size, minimum_padding))
-    }
-
-    // Takes an unpadded message chunk and adds padding as well as space to the end to accomodate a signature.
-    // Also modifies the message size to include the new padding/signature
-    fn add_space_for_padding_and_signature(
-        &self,
-        message_chunk: &MessageChunk,
-    ) -> Result<Vec<u8>, Error> {
-        let chunk_info = message_chunk.chunk_info(self)?;
-        let data = &message_chunk.data[..];
-
-        let security_header = chunk_info.security_header;
-
-        // Signature size (if required)
-        let signature_size = self.signature_size(&security_header);
-
-        // Write padding
-        let body_size = chunk_info.body_length;
-
-        let (padding_size, minimum_padding) = self.padding_size(
-            &security_header,
-            body_size,
-            signature_size,
-            chunk_info.message_header.message_type,
-        )?;
-
-        let buffer = Vec::with_capacity(message_chunk.data.len() + padding_size + signature_size);
-        let mut stream = Cursor::new(buffer);
-
-        // First off just write out the src to the buffer. The message header, security header, sequence header and payload
-        stream.write_all(data)?;
-
-        if padding_size > 0 {
-            // A number of bytes are written out equal to the padding size.
-            // Each byte is the padding size. So if padding size is 15 then
-            // there will be 15 bytes all with the value 15
-            if minimum_padding == 1 {
-                let padding_byte = ((padding_size - 1) & 0xff) as u8;
-                let _ = write_bytes(&mut stream, padding_byte, padding_size)?;
-            } else if minimum_padding == 2 {
-                // Padding and then extra padding
-                let padding_byte = ((padding_size - 2) & 0xff) as u8;
-                let extra_padding_byte = ((padding_size - 2) >> 8) as u8;
-                trace!(
-                    "adding extra padding - padding_byte = {}, extra_padding_byte = {}",
-                    padding_byte,
-                    extra_padding_byte
-                );
-                let _ = write_bytes(&mut stream, padding_byte, padding_size - 1)?;
-                write_u8(&mut stream, extra_padding_byte)?;
-            }
-        }
-
-        // Write zeros for the signature
-        let _ = write_bytes(&mut stream, 0u8, signature_size)?;
-
-        // Update message header to reflect size with padding + signature
-        let message_size = data.len() + padding_size + signature_size;
-        Self::update_message_size_and_truncate(stream.into_inner(), message_size)
     }
 
     fn update_message_size(data: &mut [u8], message_size: usize) -> Result<(), Error> {
@@ -665,36 +578,57 @@ impl SecureChannel {
             && (self.security_mode == MessageSecurityMode::Sign
                 || self.security_mode == MessageSecurityMode::SignAndEncrypt)
         {
-            let encrypted_data_offset =
-                message_chunk.encrypted_data_offset(&self.decoding_options())?;
-
             // S - Message Header
             // S - Security Header
             // S - Sequence Header - E
             // S - Body            - E
             // S - Padding         - E
             //     Signature       - E
-
-            let mut data = self.add_space_for_padding_and_signature(message_chunk)?;
+            let chunk_info = message_chunk.chunk_info(self)?;
+            let padding = self.get_padding_block_sizes(
+                &chunk_info.security_header,
+                chunk_info.message_header.message_type,
+            )?;
+            let header_size = chunk_info.sequence_header_offset;
             Self::log_crypto_data("Chunk before padding", &message_chunk.data[..]);
-            Self::log_crypto_data("Chunk after padding", &data[..]);
-
-            // Encrypted range is from the sequence header to the end
-            let encrypted_range = encrypted_data_offset..data.len();
 
             // Encrypt and sign - open secure channel
-            let encrypted_size = if message_chunk.is_open_secure_channel(&self.decoding_options()) {
-                self.asymmetric_sign_and_encrypt(
-                    self.security_policy,
-                    &mut data,
-                    encrypted_range,
+            let encrypted_size = if chunk_info
+                .message_header
+                .message_type
+                .is_open_secure_channel()
+            {
+                let Some(own_private_key) = self.private_key.as_ref() else {
+                    return Err(StatusCode::BadInvalidState);
+                };
+                let Some(remote_public_key) = self
+                    .remote_cert
+                    .as_ref()
+                    .map(|p| p.public_key())
+                    .transpose()?
+                else {
+                    return Err(StatusCode::BadInvalidState);
+                };
+                let mut state = EncryptionState::new(
+                    &message_chunk.data,
                     dst,
-                )?
+                    header_size,
+                    own_private_key.size(),
+                    padding,
+                )?;
+                Self::log_crypto_data("Chunk after padding", state.data());
+                self.asymmetric_sign_and_encrypt(&mut state, own_private_key, &remote_public_key)?
             } else {
                 // Symmetric encrypt and sign
-                let signed_range =
-                    0..(data.len() - self.security_policy.symmetric_signature_size());
-                self.symmetric_sign_and_encrypt(&mut data, signed_range, encrypted_range, dst)?
+                let mut state = EncryptionState::new(
+                    &message_chunk.data,
+                    dst,
+                    header_size,
+                    self.security_policy.symmetric_signature_size(),
+                    padding,
+                )?;
+                Self::log_crypto_data("Chunk after padding", state.data());
+                self.symmetric_sign_and_encrypt(&mut state)?
             };
 
             Self::log_crypto_data("Chunk after encryption", &dst[..encrypted_size]);
@@ -937,69 +871,19 @@ impl SecureChannel {
     /// Signs the source data in place.
     fn asymmetric_sign_and_encrypt(
         &self,
-        security_policy: SecurityPolicy,
-        src: &mut [u8],
-        encrypted_range: Range<usize>,
-        dst: &mut [u8],
+        state: &mut EncryptionState<'_>,
+        own_private_key: &PrivateKey,
+        remote_public_key: &PublicKey,
     ) -> Result<usize, StatusCode> {
-        let header_size = encrypted_range.start;
-
-        let signing_key = self.private_key.as_ref().unwrap();
-        let signing_key_size = signing_key.size();
-
-        let signed_range = 0..(encrypted_range.end - signing_key_size);
-        let signature_range = signed_range.end..encrypted_range.end;
-
-        trace!("Header size = {}, Encrypted range = {:?}, Signed range = {:?}, Signature range = {:?}, signature size = {}", header_size, encrypted_range, signed_range, signature_range, signing_key_size);
-
-        let encryption_key = self.remote_cert.as_ref().unwrap().public_key()?;
-
-        // Encryption will change the size of the chunk. Since we sign before encrypting, we need to
-        // compute that size and change the message header to be that new size
-        let cipher_text_size = {
-            let plain_text_size = encrypted_range.end - encrypted_range.start;
-            let cipher_text_size =
-                security_policy.calculate_cipher_text_size(plain_text_size, &encryption_key);
-            trace!(
-                "plain_text_size = {}, encrypted_text_size = {}",
-                plain_text_size,
-                cipher_text_size
-            );
-            cipher_text_size
-        };
-        Self::update_message_size(src, header_size + cipher_text_size)?;
-        dst[0..encrypted_range.start].copy_from_slice(&src[0..encrypted_range.start]);
-
-        // Sign the message header, security header, sequence header, body, padding
-        let (l, r) = src.split_at_mut(signed_range.end);
-        security_policy.asymmetric_sign(signing_key, l, &mut r[0..signing_key_size])?;
-
-        // tmp[signature_range.clone()].copy_from_slice(&signature);
-        assert_eq!(encrypted_range.end, signature_range.end);
-
-        Self::log_crypto_data("Chunk after signing", &dst[..signature_range.end]);
-
-        // Encrypt the sequence header, payload, signature portion into dst
-        let encrypted_size = security_policy.asymmetric_encrypt(
-            &encryption_key,
-            &src[encrypted_range.clone()],
-            &mut dst[encrypted_range.start..],
+        // The policy sets the final message size in the header, then signs and encrypts.
+        let encrypted_size = self.security_policy.asymmetric_sign_and_encrypt(
+            own_private_key,
+            remote_public_key,
+            state,
         )?;
+        state.copy_headers();
 
-        // Validate encrypted size is right
-        if encrypted_size != cipher_text_size {
-            panic!(
-                "Encrypted block size {encrypted_size} is not the same as calculated cipher text size {cipher_text_size}"
-            );
-        }
-
-        //{
-        //    debug!("Encrypted size in bytes = {} compared to encrypted range {:?}", encrypted_size, encrypted_range);
-        //    Self::log_crypto_data("Decrypted data", src);
-        //    Self::log_crypto_data("Encrypted data", &dst[0..encrypted_size]);
-        //}
-
-        Ok(header_size + encrypted_size)
+        Ok(state.header_size() + encrypted_size)
     }
 
     fn check_padding_bytes(
@@ -1254,70 +1138,39 @@ impl SecureChannel {
     ///     Signature       - E
     pub fn symmetric_sign_and_encrypt(
         &self,
-        src: &mut [u8],
-        signed_range: Range<usize>,
-        encrypted_range: Range<usize>,
-        dst: &mut [u8],
+        state: &mut EncryptionState<'_>,
     ) -> Result<usize, StatusCode> {
         let encrypted_size = match self.security_mode {
             MessageSecurityMode::None => {
                 trace!("encrypt_and_sign is doing nothing because security mode == None");
                 // Just copy data to out
-                dst.copy_from_slice(src);
-
-                src.len()
+                state.copy_data_to_output();
+                state.src_len()
             }
             MessageSecurityMode::Sign => {
                 trace!("encrypt_and_sign security mode == Sign");
                 self.expect_supported_security_policy();
-                let size = self.symmetric_sign_in_place(src, signed_range)?;
-                dst[0..size].copy_from_slice(&src[0..size]);
-                size
+                self.security_policy
+                    .symmetric_sign(self.local_keys(), state)?;
+                state.copy_data_to_output();
+                state.src_len()
             }
             MessageSecurityMode::SignAndEncrypt => {
-                trace!("encrypt_and_sign security mode == SignAndEncrypt, signed_range = {:?}, encrypted_range = {:?}", signed_range, encrypted_range);
+                trace!("encrypt_and_sign security mode == SignAndEncrypt");
                 self.expect_supported_security_policy();
 
-                // Sign the block
-                self.symmetric_sign_in_place(src, signed_range)?;
+                let encrypted_size = self
+                    .security_policy
+                    .symmetric_sign_and_encrypt(self.local_keys(), state)?;
+                state.copy_headers();
 
-                // Encrypt the sequence header, payload, signature
-                let keys = self.local_keys();
-                let encrypted_size = self.security_policy.symmetric_encrypt(
-                    keys,
-                    &src[encrypted_range.clone()],
-                    &mut dst[encrypted_range.start..],
-                )?;
-                // Copy the message header / security header
-                dst[..encrypted_range.start].copy_from_slice(&src[..encrypted_range.start]);
-
-                encrypted_range.start + encrypted_size
+                state.header_size() + encrypted_size
             }
             MessageSecurityMode::Invalid => {
                 panic!("Message security mode is invalid");
             }
         };
         Ok(encrypted_size)
-    }
-
-    fn symmetric_sign_in_place(
-        &self,
-        buf: &mut [u8],
-        signed_range: Range<usize>,
-    ) -> Result<usize, StatusCode> {
-        let signature_size = self.security_policy.symmetric_signature_size();
-        trace!(
-            "signed_range = {:?}, signature len = {}",
-            signed_range,
-            signature_size
-        );
-
-        // Sign the message header, security header, sequence header, body, padding
-        let (l, r) = buf.split_at_mut(signed_range.end);
-        self.security_policy
-            .symmetric_sign(self.local_keys(), l, &mut r[0..signature_size])?;
-
-        Ok(signed_range.end + signature_size)
     }
 
     /// Decrypts and verifies data.

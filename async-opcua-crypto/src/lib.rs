@@ -13,9 +13,8 @@ use opcua_types::{
 };
 use tracing::{error, trace};
 
-pub use crate::aes::{AesKey, KeySize, PKey, PrivateKey, PublicKey};
+pub use crate::symmetric::{AesKey, KeySize, PKey, PrivateKey, PublicKey};
 pub use crate::x509::{X509Data, X509Error, X509};
-pub use aes::key_exchange::{KeyExchange, SymmetricKeyPair};
 pub use certificate_store::{
     ApplicationCertificateKind, CertificatePath, CertificateStore, CertificateStoreConfig,
 };
@@ -25,6 +24,7 @@ pub use certificate_validator::{
 pub use policy::{AesDerivedKeys, PaddingInfo, SecureChannelRole};
 pub use security_policy::SecurityPolicy;
 pub use state::{DecryptionState, EncryptionState, MESSAGE_SIZE_OFFSET};
+pub use symmetric::key_exchange::{KeyExchange, SymmetricKeyPair};
 pub use thumbprint::Thumbprint;
 pub use user_identity::{
     legacy_decrypt_secret, legacy_encrypt_secret, verify_x509_identity_token,
@@ -46,7 +46,7 @@ mod x509;
 
 mod policy;
 
-mod aes;
+mod symmetric;
 
 /// Size of a SHA1 hash value in bytes
 pub const SHA1_SIZE: usize = 20;

@@ -4,7 +4,6 @@ use std::io::Write;
 use opcua_types::StatusCode;
 
 use crate::{
-    aes::calculate_cipher_text_size,
     certificate_store::*,
     from_hex, hash,
     policy::rsa::{
@@ -12,6 +11,7 @@ use crate::{
         RsaSecurityPolicy,
     },
     random,
+    symmetric::calculate_cipher_text_size,
     tests::{
         make_certificate_store, make_test_cert_1024, make_test_cert_2048, APPLICATION_HOSTNAME,
         APPLICATION_URI,

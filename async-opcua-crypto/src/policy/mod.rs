@@ -6,7 +6,7 @@ pub(crate) mod rsa;
 pub use aes::AesDerivedKeys;
 
 use crate::{
-    aes::key_exchange::{KeyExchange, NoneKeyExchange},
+    symmetric::key_exchange::{KeyExchange, NoneKeyExchange},
     DecryptionState, EncryptionState, PrivateKey, PublicKey,
 };
 

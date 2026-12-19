@@ -4,7 +4,6 @@ use opcua_types::{Error, StatusCode};
 use rsa::{Oaep, Pkcs1v15Encrypt};
 
 use crate::{
-    aes::{calculate_cipher_text_size, key_exchange::RsaEncryptedKeyExchange},
     hash,
     policy::{
         aes::{
@@ -13,6 +12,7 @@ use crate::{
         },
         minimum_padding, SecurityPolicyImpl,
     },
+    symmetric::{calculate_cipher_text_size, key_exchange::RsaEncryptedKeyExchange},
     AesDerivedKeys, DecryptionState, EncryptionState, KeySize, PaddingInfo, PrivateKey, PublicKey,
     SecureChannelRole,
 };
@@ -291,7 +291,7 @@ impl<T: RsaSecurityPolicy + 'static> SecurityPolicyImpl for RsaPolicy<T> {
 
     fn begin_key_exchange(
         _role: SecureChannelRole,
-    ) -> Box<dyn crate::aes::key_exchange::KeyExchange> {
+    ) -> Box<dyn crate::symmetric::key_exchange::KeyExchange> {
         Box::new(RsaEncryptedKeyExchange::<T>::new())
     }
 

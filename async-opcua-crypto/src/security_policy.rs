@@ -227,7 +227,7 @@ impl SecurityPolicy {
     pub fn begin_key_exchange(
         &self,
         role: SecureChannelRole,
-    ) -> Box<dyn crate::aes::key_exchange::KeyExchange> {
+    ) -> Box<dyn crate::symmetric::key_exchange::KeyExchange> {
         call_with_policy!(self, |T| { T::begin_key_exchange(role) })
     }
 

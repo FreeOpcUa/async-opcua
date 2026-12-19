@@ -65,8 +65,8 @@ impl<T: RsaSecurityPolicy + 'static> super::KeyExchange for RsaEncryptedKeyExcha
 #[cfg(test)]
 mod tests {
     use crate::{
-        aes::key_exchange::RsaEncryptedKeyExchange, policy::rsa::Basic128Rsa15, AesDerivedKeys,
-        KeyExchange, SecureChannelRole, SecurityPolicy,
+        policy::rsa::Basic128Rsa15, symmetric::key_exchange::RsaEncryptedKeyExchange,
+        AesDerivedKeys, KeyExchange, SecureChannelRole, SecurityPolicy,
     };
 
     #[test]

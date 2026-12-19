@@ -4,30 +4,23 @@
 
 //! The secure channel handles security on an OPC-UA connection.
 
-use std::{
-    collections::HashMap,
-    io::Cursor,
-    ops::{Deref, Range},
-    sync::Arc,
-    time::Instant,
-};
+use std::{collections::HashMap, io::Cursor, ops::Deref, sync::Arc, time::Instant};
 
-use bytes::Buf;
 use chrono::Duration;
 use tracing::{error, trace};
 
 use opcua_crypto::{
-    AesDerivedKeys, CertificateStore, EncryptionState, KeyExchange, KeySize, PaddingInfo,
-    PrivateKey, PublicKey, SecureChannelRole, SecurityPolicy, X509,
+    AesDerivedKeys, CertificateStore, DecryptionState, EncryptionState, KeyExchange, KeySize,
+    PaddingInfo, PrivateKey, PublicKey, SecureChannelRole, SecurityPolicy, X509,
 };
 use opcua_types::{
-    status_code::StatusCode, write_u32, ByteString, ChannelSecurityToken, ContextOwned, DateTime,
+    status_code::StatusCode, ByteString, ChannelSecurityToken, ContextOwned, DateTime,
     DecodingOptions, Error, MessageSecurityMode, NamespaceMap, SimpleBinaryDecodable,
 };
 use parking_lot::RwLock;
 
 use super::{
-    message_chunk::{MessageChunk, MessageChunkHeader, MessageChunkType, MESSAGE_SIZE_OFFSET},
+    message_chunk::{MessageChunk, MessageChunkHeader, MessageChunkType},
     security_header::{AsymmetricSecurityHeader, SecurityHeader, SymmetricSecurityHeader},
 };
 
@@ -546,24 +539,6 @@ impl SecureChannel {
         }
     }
 
-    fn update_message_size(data: &mut [u8], message_size: usize) -> Result<(), Error> {
-        // Read and rewrite the message_size in the header
-        let mut stream = Cursor::new(data);
-        stream.advance(MESSAGE_SIZE_OFFSET);
-        write_u32(&mut stream, message_size as u32)
-    }
-
-    /// Writes message size and truncates the message to fit.
-    pub fn update_message_size_and_truncate(
-        mut data: Vec<u8>,
-        message_size: usize,
-    ) -> Result<Vec<u8>, Error> {
-        Self::update_message_size(&mut data[..], message_size)?;
-        // Truncate vector to the size
-        data.truncate(message_size);
-        Ok(data)
-    }
-
     fn log_crypto_data(message: &str, data: &[u8]) {
         crate::debug::log_buffer(message, data);
     }
@@ -677,7 +652,7 @@ impl SecureChannel {
         &self,
         src: bytes::Bytes,
         security_header: SecurityHeader,
-        encrypted_range: Range<usize>,
+        header_size: usize,
     ) -> Result<(MessageChunk, SecurityPolicy), Error> {
         // The OpenSecureChannel is the first thing we receive so we must examine
         // the security policy and use it to determine if the packet must be decrypted.
@@ -744,17 +719,13 @@ impl SecureChannel {
         let receiver_thumbprint = security_header.receiver_certificate_thumbprint;
         trace!("Receiver thumbprint = {:?}", receiver_thumbprint);
 
-        let mut decrypted_data = vec![0u8; encrypted_range.end];
-        let decrypted_size = self.asymmetric_decrypt_and_verify(
+        let msg = self.asymmetric_decrypt_and_verify(
             security_policy,
             &verification_key,
             receiver_thumbprint,
             &src,
-            encrypted_range,
-            &mut decrypted_data,
+            header_size,
         )?;
-
-        let msg = Self::update_message_size_and_truncate(decrypted_data, decrypted_size)?;
 
         Ok((MessageChunk { data: msg.into() }, security_policy))
     }
@@ -763,16 +734,8 @@ impl SecureChannel {
         &self,
         src: bytes::Bytes,
         security_header: SecurityHeader,
-        signed_range: Range<usize>,
-        encrypted_range: Range<usize>,
+        header_size: usize,
     ) -> Result<MessageChunk, Error> {
-        // Symmetric decrypt and verify
-        trace!(
-            "Decrypting block with signature info {:?} and encrypt info {:?}",
-            signed_range,
-            encrypted_range
-        );
-
         let SecurityHeader::Symmetric(security_header) = security_header else {
             return Err(Error::new(
                 StatusCode::BadUnexpectedError,
@@ -780,19 +743,9 @@ impl SecureChannel {
             ));
         };
 
-        let mut decrypted_data = vec![0u8; encrypted_range.end];
-        let decrypted_size = self.symmetric_decrypt_and_verify(
-            &src,
-            signed_range,
-            encrypted_range,
-            security_header.token_id,
-            &mut decrypted_data,
-        )?;
-
-        // Value returned from symmetric_decrypt_and_verify is the end of the actual decrypted data.
-        Ok(MessageChunk {
-            data: Self::update_message_size_and_truncate(decrypted_data, decrypted_size)?.into(),
-        })
+        let data =
+            self.symmetric_decrypt_and_verify(&src, header_size, security_header.token_id)?;
+        Ok(MessageChunk { data: data.into() })
     }
 
     fn is_secure_connection(&self) -> bool {
@@ -806,10 +759,7 @@ impl SecureChannel {
     /// Decrypts and verifies the body data if the mode / policy requires it
     pub fn verify_and_remove_security(&self, src: bytes::Bytes) -> Result<MessageChunk, Error> {
         // Get message & security header from data
-        let (message_header, security_header, encrypted_data_offset) =
-            self.decode_message_header(&src)?;
-        let message_size = message_header.message_size as usize;
-        let encrypted_range = encrypted_data_offset..message_size;
+        let (message_header, security_header, header_size) = self.decode_message_header(&src)?;
 
         // S - Message Header
         // S - Security Header
@@ -819,12 +769,10 @@ impl SecureChannel {
         //     Signature       - E
         if message_header.message_type.is_open_secure_channel() {
             let (decrypted_chunk, _) =
-                self.decrypt_open_secure_channel(src, security_header, encrypted_range)?;
+                self.decrypt_open_secure_channel(src, security_header, header_size)?;
             Ok(decrypted_chunk)
         } else if self.is_secure_connection() {
-            let signature_size = self.security_policy.symmetric_signature_size();
-            let signed_range = 0..(message_size - signature_size);
-            self.decrypt_chunk(src, security_header, signed_range, encrypted_range)
+            self.decrypt_chunk(src, security_header, header_size)
         } else {
             Ok(MessageChunk { data: src })
         }
@@ -839,10 +787,7 @@ impl SecureChannel {
         src: bytes::Bytes,
     ) -> Result<MessageChunk, Error> {
         // Get message & security header from data
-        let (message_header, security_header, encrypted_data_offset) =
-            self.decode_message_header(&src)?;
-        let message_size = message_header.message_size as usize;
-        let encrypted_range = encrypted_data_offset..message_size;
+        let (message_header, security_header, header_size) = self.decode_message_header(&src)?;
 
         // S - Message Header
         // S - Security Header
@@ -855,13 +800,11 @@ impl SecureChannel {
             // the security policy and use it to determine if the packet must be decrypted.
 
             let (decrypted_chunk, security_policy) =
-                self.decrypt_open_secure_channel(src, security_header, encrypted_range)?;
+                self.decrypt_open_secure_channel(src, security_header, header_size)?;
             self.security_policy = security_policy;
             Ok(decrypted_chunk)
         } else if self.is_secure_connection() {
-            let signature_size = self.security_policy.symmetric_signature_size();
-            let signed_range = 0..(message_size - signature_size);
-            self.decrypt_chunk(src, security_header, signed_range, encrypted_range)
+            self.decrypt_chunk(src, security_header, header_size)
         } else {
             Ok(MessageChunk { data: src })
         }
@@ -886,86 +829,14 @@ impl SecureChannel {
         Ok(state.header_size() + encrypted_size)
     }
 
-    fn check_padding_bytes(
-        padding_bytes: &[u8],
-        expected_padding_byte: u8,
-        padding_range_start: usize,
-    ) -> Result<(), Error> {
-        for (i, b) in padding_bytes.iter().enumerate() {
-            if *b != expected_padding_byte {
-                return Err(Error::new(
-                    StatusCode::BadSecurityChecksFailed,
-                    format!(
-                        "Expected padding byte {}, got {} at index {}",
-                        expected_padding_byte,
-                        *b,
-                        padding_range_start + i
-                    ),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    /// Verify that the padding is correct. Padding is expected to be before the supplied padding end index.
-    ///
-    /// Function returns the padding range so caller can strip the range if it so desires.
-    fn verify_padding(
-        &self,
-        src: &[u8],
-        key_size: usize,
-        padding_end: usize,
-    ) -> Result<Range<usize>, Error> {
-        let padding_range = if key_size > 256 {
-            let padding_byte = src[padding_end - 2];
-            let extra_padding_byte = src[padding_end - 1];
-            let padding_size = ((extra_padding_byte as usize) << 8) + (padding_byte as usize);
-            let padding_range = (padding_end - padding_size - 2)..padding_end;
-
-            trace!("Extra padding - extra_padding_byte = {}, padding_byte = {}, padding_end = {}, padding_size = {}", extra_padding_byte, padding_byte, padding_end, padding_size);
-
-            // Check padding bytes and extra padding byte
-            Self::check_padding_bytes(
-                &src[padding_range.start..(padding_range.end - 1)],
-                padding_byte,
-                padding_range.start,
-            )?;
-            if src[padding_range.end - 1] != extra_padding_byte {
-                return Err(Error::new(
-                    StatusCode::BadSecurityChecksFailed,
-                    format!(
-                        "Expected extra padding byte {}, at index {}",
-                        extra_padding_byte, padding_range.start
-                    ),
-                ));
-            }
-            padding_range
-        } else {
-            let padding_byte = src[padding_end - 1];
-            let padding_size = padding_byte as usize;
-            let padding_range = (padding_end - padding_size - 1)..padding_end;
-            // Check padding bytes
-            Self::check_padding_bytes(
-                &src[padding_range.clone()],
-                padding_byte,
-                padding_range.start,
-            )?;
-            padding_range
-        };
-        trace!("padding_range = {:?}", padding_range);
-        Ok(padding_range)
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn asymmetric_decrypt_and_verify(
         &self,
         security_policy: SecurityPolicy,
         verification_key: &PublicKey,
         receiver_thumbprint: ByteString,
         src: &[u8],
-        encrypted_range: Range<usize>,
-        dst: &mut [u8],
-    ) -> Result<usize, Error> {
+        header_size: usize,
+    ) -> Result<Vec<u8>, Error> {
         // Asymmetric encrypt requires the caller supply the security policy
         if !security_policy.is_supported() {
             return Err(Error::new(StatusCode::BadSecurityPolicyRejected, format!(
@@ -981,87 +852,24 @@ impl SecureChannel {
         //
         // The receiver certificate thumbprint identifies which of our certs was used by the client
         // to encrypt the message. We have to work out from the thumbprint which cert to use
-
-        let our_cert = self.cert.as_ref().unwrap();
-        let our_thumbprint = our_cert.thumbprint();
-        if our_thumbprint.value() != receiver_thumbprint.as_ref() {
-            Err(Error::new(
+        let (Some(our_cert), Some(private_key)) = (self.cert.as_ref(), self.private_key.as_ref())
+        else {
+            return Err(Error::new(
+                StatusCode::BadNoValidCertificates,
+                "No application certificate and private key to decrypt with",
+            ));
+        };
+        if our_cert.thumbprint().value() != receiver_thumbprint.as_ref() {
+            return Err(Error::new(
                 StatusCode::BadNoValidCertificates,
                 "Supplied thumbprint does not match application certificate's thumbprint",
-            ))
-        } else {
-            // Copy message, security header
-            dst[..encrypted_range.start].copy_from_slice(&src[..encrypted_range.start]);
-
-            // Decrypt and copy encrypted block
-            // Note that the unencrypted size can be less than the encrypted size due to removal
-            // of padding, so the ranges that were supplied to this function must be offset to compensate.
-            let encrypted_size = encrypted_range.end - encrypted_range.start;
-            trace!("Decrypting message range {:?}", encrypted_range);
-            let mut decrypted_tmp = vec![0u8; encrypted_size];
-
-            let private_key = self.private_key.as_ref().unwrap();
-            let decrypted_size = security_policy.asymmetric_decrypt(
-                private_key,
-                &src[encrypted_range.clone()],
-                &mut decrypted_tmp,
-            )?;
-            trace!(
-                "Decrypted bytes = {} compared to encrypted range {}",
-                decrypted_size,
-                encrypted_size
-            );
-            // Self::log_crypto_data("Decrypted Bytes = ", &decrypted_tmp[..decrypted_size]);
-
-            let verification_key_signature_size = verification_key.size();
-            trace!(
-                "Verification key size = {}",
-                verification_key_signature_size
-            );
-
-            // Copy the bytes to dst
-            dst[encrypted_range.start..(encrypted_range.start + decrypted_size)]
-                .copy_from_slice(&decrypted_tmp[0..decrypted_size]);
-
-            // The signature range is at the end of the decrypted block for the verification key's signature
-            let signature_dst_offset =
-                encrypted_range.start + decrypted_size - verification_key_signature_size;
-            let signature_range_dst =
-                signature_dst_offset..(signature_dst_offset + verification_key_signature_size);
-
-            // The signed range is from 0 to the end of the plaintext except for key size
-            let signed_range_dst = 0..signature_dst_offset;
-
-            // Self::log_crypto_data("Decrypted data = ", &dst[..signature_range_dst.end]);
-
-            // Verify signature (contained encrypted portion) using verification key
-            trace!(
-                "Verifying signature range {:?} with signature at {:?}",
-                signed_range_dst,
-                signature_range_dst
-            );
-            // Keysize for padding is publickey length if avaiable
-            let key_size = if let Some(rem) = &self.cert {
-                if let Ok(cert) = rem.public_key() {
-                    cert.size()
-                } else {
-                    verification_key.size()
-                }
-            } else {
-                verification_key.size()
-            };
-            security_policy.asymmetric_verify_signature(
-                verification_key,
-                &dst[signed_range_dst],
-                &dst[signature_range_dst.clone()],
-            )?;
-
-            // Verify that the padding is correct
-            let padding_range = self.verify_padding(dst, key_size, signature_range_dst.start)?;
-
-            // Decrypted and verified into dst
-            Ok(padding_range.start)
+            ));
         }
+
+        // The signature is made with the sender's private key, so it is the size of their key.
+        let mut state = DecryptionState::new(src, header_size, verification_key.size())?;
+        security_policy.asymmetric_decrypt_and_verify(private_key, verification_key, &mut state)?;
+        state.finish()
     }
 
     /// Get the local nonce.
@@ -1173,121 +981,47 @@ impl SecureChannel {
         Ok(encrypted_size)
     }
 
-    /// Decrypts and verifies data.
-    ///
-    /// Returns the size of the decrypted data
-    ///
-    /// S - Message Header
-    /// S - Security Header
-    /// S - Sequence Header - E
-    /// S - Body            - E
-    /// S - Padding         - E
-    ///     Signature       - E
+    /// Verify the signature of a received chunk, and decrypt it if the security mode
+    /// requires it. Returns the chunk without padding or signature, with the message size
+    /// in its header set to match.
     pub fn symmetric_decrypt_and_verify(
         &self,
         src: &[u8],
-        signed_range: Range<usize>,
-        encrypted_range: Range<usize>,
+        header_size: usize,
         token_id: u32,
-        dst: &mut [u8],
-    ) -> Result<usize, Error> {
-        match self.security_mode {
-            MessageSecurityMode::None => {
-                // Just copy everything from src to dst
-                dst[..].copy_from_slice(src);
-                Ok(src.len())
-            }
-            MessageSecurityMode::Sign => {
-                self.expect_supported_security_policy();
-                dst.copy_from_slice(src);
-                // Copy everything
-                let signature_range = signed_range.end..src.len();
-                trace!(
-                    "signed range = {:?}, signature range = {:?}",
-                    signed_range,
-                    signature_range
-                );
-                let verification_key = self.get_remote_keys(token_id).ok_or_else(|| {
-                    Error::new(
-                        StatusCode::BadSecureChannelClosed,
-                        "Missing verification key",
-                    )
-                })?;
-                self.security_policy.symmetric_verify_signature(
-                    verification_key,
-                    &dst[signed_range.clone()],
-                    &dst[signature_range],
-                )?;
-
-                Ok(signed_range.end)
-            }
-            MessageSecurityMode::SignAndEncrypt => {
-                self.expect_supported_security_policy();
-
-                // There is an expectation that the block is padded so, this is a quick test
-                let ciphertext_size = encrypted_range.end - encrypted_range.start;
-                //                if ciphertext_size % 16 != 0 {
-                //                    error!("The cipher text size is not padded properly, size = {}", ciphertext_size);
-                //                    return Err(StatusCode::BadUnexpectedError);
-                //                }
-
-                // Copy security header
-                dst[..encrypted_range.start].copy_from_slice(&src[..encrypted_range.start]);
-
-                // Decrypt encrypted portion
-                let mut decrypted_tmp = vec![0u8; ciphertext_size + 16]; // tmp includes +16 for blocksize
-                let keys = self.get_remote_keys(token_id).ok_or_else(|| {
-                    Error::new(
-                        StatusCode::BadSecureChannelClosed,
-                        "Missing decryption keys",
-                    )
-                })?;
-
-                trace!(
-                    "Secure decrypt called with encrypted range {:?}",
-                    encrypted_range
-                );
-                let decrypted_size = self.security_policy.symmetric_decrypt(
-                    keys,
-                    &src[encrypted_range.clone()],
-                    &mut decrypted_tmp[..],
-                )?;
-
-                // Self::log_crypto_data("Encrypted buffer", &src[..encrypted_range.end]);
-                let encrypted_range =
-                    encrypted_range.start..(encrypted_range.start + decrypted_size);
-                dst[encrypted_range.clone()].copy_from_slice(&decrypted_tmp[..decrypted_size]);
-                Self::log_crypto_data("Decrypted buffer", &dst[..encrypted_range.end]);
-
-                // Verify signature (after encrypted portion)
-                let signature_range = (encrypted_range.end
-                    - self.security_policy.symmetric_signature_size())
-                    ..encrypted_range.end;
-                trace!(
-                    "signed range = {:?}, signature range = {:?}",
-                    signed_range,
-                    signature_range
-                );
-                let signature_start = signature_range.start;
-                self.security_policy.symmetric_verify_signature(
-                    keys,
-                    &dst[signed_range],
-                    &dst[signature_range],
-                )?;
-
-                let key_size = self.security_policy.encrypting_key_length();
-
-                // Verify that the padding is correct and get the padded range.
-                let padding_range = self.verify_padding(dst, key_size, signature_start)?;
-
-                // Decrypted range minus padding and signature.
-                Ok(padding_range.start)
-            }
+    ) -> Result<Vec<u8>, Error> {
+        let encrypted = match self.security_mode {
+            MessageSecurityMode::None => return Ok(src.to_vec()),
+            MessageSecurityMode::Sign => false,
+            MessageSecurityMode::SignAndEncrypt => true,
             MessageSecurityMode::Invalid => {
-                // Use the security policy to decrypt the block using the token
-                panic!("Message security mode is invalid");
+                return Err(Error::new(
+                    StatusCode::BadSecurityModeRejected,
+                    "Message security mode is invalid",
+                ))
             }
+        };
+        self.expect_supported_security_policy();
+
+        let keys = self.get_remote_keys(token_id).ok_or_else(|| {
+            Error::new(
+                StatusCode::BadSecureChannelClosed,
+                format!("Missing keys for token {token_id}"),
+            )
+        })?;
+        let mut state = DecryptionState::new(
+            src,
+            header_size,
+            self.security_policy.symmetric_signature_size(),
+        )?;
+        if encrypted {
+            self.security_policy
+                .symmetric_decrypt_and_verify(keys, &mut state)?;
+        } else {
+            self.security_policy.symmetric_verify(keys, &mut state)?;
         }
+        Self::log_crypto_data("Decrypted buffer", state.data());
+        state.finish()
     }
 
     // Panic code which requires a policy

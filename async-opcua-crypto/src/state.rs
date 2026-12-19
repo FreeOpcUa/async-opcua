@@ -169,6 +169,207 @@ impl<'a> EncryptionState<'a> {
     }
 }
 
+/// Wrapper around an in-progress decryption pass. Given to the policy to decrypt and verify
+/// a received message chunk.
+///
+/// The state builds the decrypted chunk: the headers are copied as they are, and the policy
+/// writes the decrypted data after them. Once the policy has verified the signature and
+/// removed the padding, [`DecryptionState::finish`] returns the chunk, with the message size
+/// in its header set to the size of the decrypted chunk.
+pub struct DecryptionState<'a> {
+    src: &'a [u8],
+    dst: Vec<u8>,
+    header_size: usize,
+    signature_size: usize,
+    /// End of the message within `dst`, set once the signature is verified and the padding
+    /// is removed.
+    message_end: Option<usize>,
+}
+
+impl<'a> DecryptionState<'a> {
+    /// Create a new decryption state for a received message chunk.
+    ///
+    ///  - `chunk` is the chunk as received.
+    ///  - `header_size` is the size of the headers before the encrypted range, i.e. the
+    ///    offset of the sequence header.
+    ///  - `signature_size` is the size of the signature at the end of the decrypted data.
+    pub fn new(chunk: &'a [u8], header_size: usize, signature_size: usize) -> Result<Self, Error> {
+        if header_size < MESSAGE_SIZE_OFFSET + 4 || header_size > chunk.len() {
+            return Err(Error::new(
+                StatusCode::BadDecodingError,
+                format!(
+                    "Invalid header size {header_size} for a message chunk of {} bytes",
+                    chunk.len()
+                ),
+            ));
+        }
+        let mut dst = Vec::with_capacity(chunk.len() + MAX_BLOCK_SLACK);
+        dst.extend_from_slice(&chunk[..header_size]);
+        Ok(Self {
+            src: chunk,
+            dst,
+            header_size,
+            signature_size,
+            message_end: None,
+        })
+    }
+
+    /// Get the size of the unencrypted message headers.
+    pub fn header_size(&self) -> usize {
+        self.header_size
+    }
+
+    /// The decrypted chunk so far.
+    pub fn data(&self) -> &[u8] {
+        &self.dst
+    }
+
+    /// Take the verified chunk, with the message size in its header set to its new size.
+    ///
+    /// Fails if the policy did not verify the chunk.
+    pub fn finish(mut self) -> Result<Vec<u8>, Error> {
+        let Some(message_end) = self.message_end else {
+            return Err(Error::new(
+                StatusCode::BadInternalError,
+                "Message chunk was not verified",
+            ));
+        };
+        self.dst.truncate(message_end);
+        let message_size = u32::try_from(message_end).map_err(|_| {
+            Error::new(
+                StatusCode::BadDecodingError,
+                format!("Message size {message_end} does not fit in a message chunk"),
+            )
+        })?;
+        self.dst[MESSAGE_SIZE_OFFSET..MESSAGE_SIZE_OFFSET + 4]
+            .copy_from_slice(&message_size.to_le_bytes());
+        Ok(self.dst)
+    }
+
+    /// The data to decrypt, and a buffer to decrypt it into. The buffer is larger than the
+    /// data, since some decryption algorithms need room for an extra block.
+    /// Call [`DecryptionState::set_decrypted_length`] afterwards.
+    pub(crate) fn buffers_for_decryption(&mut self) -> (&[u8], &mut [u8]) {
+        self.dst.resize(self.src.len() + MAX_BLOCK_SLACK, 0);
+        (
+            &self.src[self.header_size..],
+            &mut self.dst[self.header_size..],
+        )
+    }
+
+    /// Set the number of bytes written to the buffer from
+    /// [`DecryptionState::buffers_for_decryption`].
+    pub(crate) fn set_decrypted_length(&mut self, length: usize) -> Result<(), Error> {
+        let end = self.header_size + length;
+        if end > self.dst.len() {
+            return Err(Error::new(
+                StatusCode::BadInternalError,
+                format!("Decrypted length {length} is larger than the decryption buffer"),
+            ));
+        }
+        self.dst.truncate(end);
+        Ok(())
+    }
+
+    /// Use the received data as it is, for chunks that are signed but not encrypted.
+    pub(crate) fn copy_unencrypted(&mut self) {
+        self.dst.truncate(self.header_size);
+        self.dst.extend_from_slice(&self.src[self.header_size..]);
+    }
+
+    /// The signed data and the signature, from the decrypted data. The signature is at
+    /// the end, and everything before it is signed.
+    pub(crate) fn buffers_for_verification(&self) -> Result<(&[u8], &[u8]), Error> {
+        let signature_start = self.signature_start()?;
+        Ok(self.dst.split_at(signature_start))
+    }
+
+    fn signature_start(&self) -> Result<usize, Error> {
+        self.dst
+            .len()
+            .checked_sub(self.signature_size)
+            .filter(|start| *start >= self.header_size)
+            .ok_or_else(|| {
+                Error::new(
+                    StatusCode::BadSecurityChecksFailed,
+                    format!(
+                        "Message chunk of {} bytes is too short for a {} byte signature",
+                        self.dst.len(),
+                        self.signature_size
+                    ),
+                )
+            })
+    }
+
+    /// Mark the message as verified, with no padding between the message and the
+    /// signature. Only call this once the signature is verified.
+    pub(crate) fn set_verified_without_padding(&mut self) -> Result<(), Error> {
+        self.message_end = Some(self.signature_start()?);
+        Ok(())
+    }
+
+    /// Check the padding before the signature, and mark the message as verified with the
+    /// message ending where the padding starts. See [`EncryptionState`] for the format.
+    ///
+    /// Only call this once the signature is verified: checking padding on data that is not
+    /// authenticated can leak information about the plain text.
+    pub(crate) fn remove_padding_after_verification(
+        &mut self,
+        padding: &PaddingInfo,
+    ) -> Result<(), Error> {
+        let padding_end = self.signature_start()?;
+        let padded = &self.dst[self.header_size..padding_end];
+        let padding_start = Self::padding_start(padded, padding.minimum_padding)?;
+        self.message_end = Some(self.header_size + padding_start);
+        Ok(())
+    }
+
+    /// Validate the padding at the end of `data`, and return where it starts.
+    fn padding_start(data: &[u8], minimum_padding: usize) -> Result<usize, Error> {
+        let invalid = |reason: &str| {
+            Error::new(
+                StatusCode::BadSecurityChecksFailed,
+                format!("Invalid padding: {reason}"),
+            )
+        };
+        let (padding_byte, padding_size) = match minimum_padding {
+            1 => {
+                let padding_byte = *data.last().ok_or_else(|| invalid("no padding"))?;
+                (padding_byte, padding_byte as usize + 1)
+            }
+            2 => {
+                let [.., padding_byte, extra_padding_byte] = data else {
+                    return Err(invalid("no padding"));
+                };
+                let size = ((*extra_padding_byte as usize) << 8) + *padding_byte as usize;
+                (*padding_byte, size + 2)
+            }
+            _ => {
+                return Err(Error::new(
+                    StatusCode::BadInternalError,
+                    format!("Invalid minimum padding {minimum_padding}"),
+                ))
+            }
+        };
+        let padding_start = data
+            .len()
+            .checked_sub(padding_size)
+            .ok_or_else(|| invalid("padding is longer than the message"))?;
+        // Every byte holds the padding size, except the extra byte for large keys.
+        let fill_end = data.len() - (minimum_padding - 1);
+        if data[padding_start..fill_end]
+            .iter()
+            .any(|b| *b != padding_byte)
+        {
+            return Err(invalid("unexpected padding byte"));
+        }
+        Ok(padding_start)
+    }
+}
+
+/// Room for an extra block when decrypting, which some algorithms need.
+const MAX_BLOCK_SLACK: usize = 16;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,5 +467,116 @@ mod tests {
         let mut dst = vec![0u8; 64];
         assert!(EncryptionState::new(&chunk, &mut dst, HEADER, 0, None).is_err());
         assert!(EncryptionState::new(&chunk, &mut dst, 4, 0, None).is_err());
+    }
+
+    fn decrypted(data: &[u8], signature_size: usize) -> DecryptionState<'_> {
+        let mut state = DecryptionState::new(data, HEADER, signature_size).unwrap();
+        state.copy_unencrypted();
+        state
+    }
+
+    #[test]
+    fn padding_round_trips() {
+        for (body, signature_size, padding) in [
+            (
+                28,
+                20,
+                PaddingInfo {
+                    block_size: 16,
+                    minimum_padding: 1,
+                },
+            ),
+            (
+                27,
+                20,
+                PaddingInfo {
+                    block_size: 16,
+                    minimum_padding: 1,
+                },
+            ),
+            (
+                10,
+                512,
+                PaddingInfo {
+                    block_size: 512,
+                    minimum_padding: 2,
+                },
+            ),
+            (
+                600,
+                256,
+                PaddingInfo {
+                    block_size: 256,
+                    minimum_padding: 1,
+                },
+            ),
+        ] {
+            let mut chunk = vec![0u8; HEADER];
+            chunk.extend((0..body).map(|i| i as u8));
+            let mut dst = vec![0u8; 4096];
+            let state =
+                EncryptionState::new(&chunk, &mut dst, HEADER, signature_size, Some(padding))
+                    .unwrap();
+            let sent = state.data().to_vec();
+
+            let mut state = decrypted(&sent, signature_size);
+            state.remove_padding_after_verification(&padding).unwrap();
+            let received = state.finish().unwrap();
+            assert_eq!(&received[HEADER..], &chunk[HEADER..]);
+            assert_eq!(message_size(&received) as usize, chunk.len());
+        }
+    }
+
+    #[test]
+    fn rejects_bad_padding() {
+        let one = PaddingInfo {
+            block_size: 16,
+            minimum_padding: 1,
+        };
+        let two = PaddingInfo {
+            block_size: 16,
+            minimum_padding: 2,
+        };
+        // Header, 3 bytes of body, then 4 bytes of padding of size 3, then a 4 byte signature.
+        let good = [&[0u8; HEADER][..], &[1, 2, 3], &[3, 3, 3, 3], &[9; 4]].concat();
+        let mut state = decrypted(&good, 4);
+        state.remove_padding_after_verification(&one).unwrap();
+        assert_eq!(state.finish().unwrap().len(), HEADER + 3);
+
+        // A padding byte that does not match.
+        let wrong_byte = [&[0u8; HEADER][..], &[1, 2, 3], &[3, 7, 3, 3], &[9; 4]].concat();
+        assert!(decrypted(&wrong_byte, 4)
+            .remove_padding_after_verification(&one)
+            .is_err());
+
+        // Padding longer than the message, for one and two byte padding sizes.
+        let too_long = [&[0u8; HEADER][..], &[200], &[9; 4]].concat();
+        assert!(decrypted(&too_long, 4)
+            .remove_padding_after_verification(&one)
+            .is_err());
+        let too_long = [&[0u8; HEADER][..], &[1, 0xff, 0xff], &[9; 4]].concat();
+        assert!(decrypted(&too_long, 4)
+            .remove_padding_after_verification(&two)
+            .is_err());
+
+        // No room for the padding size, or even for the signature.
+        assert!(decrypted(&[&[0u8; HEADER][..], &[9; 4]].concat(), 4)
+            .remove_padding_after_verification(&one)
+            .is_err());
+        assert!(decrypted(&[&[0u8; HEADER][..], &[9; 3]].concat(), 4)
+            .buffers_for_verification()
+            .is_err());
+    }
+
+    #[test]
+    fn finish_requires_verification() {
+        let chunk = [&[0u8; HEADER][..], &[1, 2, 3], &[9; 4]].concat();
+        assert!(decrypted(&chunk, 4).finish().is_err());
+
+        let mut state = decrypted(&chunk, 4);
+        state.set_verified_without_padding().unwrap();
+        let received = state.finish().unwrap();
+        assert_eq!(&received[HEADER..], &[1, 2, 3]);
+        assert_eq!(message_size(&received) as usize, HEADER + 3);
     }
 }

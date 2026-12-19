@@ -13,7 +13,7 @@ use opcua_types::{constants, ByteString, Error};
 
 use crate::{
     policy::{PaddingInfo, SecureChannelRole, SecurityPolicyImpl},
-    EncryptionState, PrivateKey, PublicKey,
+    DecryptionState, EncryptionState, PrivateKey, PublicKey,
 };
 
 use super::random;
@@ -315,6 +315,37 @@ impl SecurityPolicy {
         })
     }
 
+    /// Decrypt the chunk in `state` using our private key, verify its signature using the
+    /// sender's public key, and remove its padding.
+    pub fn asymmetric_decrypt_and_verify(
+        &self,
+        own_private_key: &PrivateKey,
+        remote_public_key: &PublicKey,
+        state: &mut DecryptionState<'_>,
+    ) -> Result<(), Error> {
+        call_with_policy!(self, |T| {
+            T::asymmetric_decrypt_and_verify(own_private_key, remote_public_key, state)
+        })
+    }
+
+    /// Verify the signature of a chunk in `state` that is signed but not encrypted.
+    pub fn symmetric_verify(
+        &self,
+        keys: &AesDerivedKeys,
+        state: &mut DecryptionState<'_>,
+    ) -> Result<(), Error> {
+        call_with_policy!(self, |T| { T::symmetric_verify(keys, state) })
+    }
+
+    /// Decrypt the chunk in `state`, verify its signature, and remove its padding.
+    pub fn symmetric_decrypt_and_verify(
+        &self,
+        keys: &AesDerivedKeys,
+        state: &mut DecryptionState<'_>,
+    ) -> Result<(), Error> {
+        call_with_policy!(self, |T| { T::symmetric_decrypt_and_verify(keys, state) })
+    }
+
     /// Produce a signature of some data using the supplied symmetric key. Signing algorithm is determined
     /// by the security policy. Signature is stored in the supplied `signature` argument.
     pub fn symmetric_sign(
@@ -344,16 +375,6 @@ impl SecurityPolicy {
         state: &mut EncryptionState<'_>,
     ) -> Result<usize, Error> {
         call_with_policy!(self, |T| { T::symmetric_sign_and_encrypt(keys, state) })
-    }
-
-    /// Decrypts the supplied data using the supplied key storing the result in the destination.
-    pub fn symmetric_decrypt(
-        &self,
-        keys: &AesDerivedKeys,
-        src: &[u8],
-        dst: &mut [u8],
-    ) -> Result<usize, Error> {
-        call_with_policy!(self, |T| { T::symmetric_decrypt(keys, src, dst) })
     }
 
     /// Get the key length used for symmetric encryption.

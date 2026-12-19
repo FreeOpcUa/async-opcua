@@ -176,8 +176,11 @@ impl SyncSampler {
         let mut tick = tokio::time::interval(interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            tick.tick().await;
-            let now = Instant::now();
+            // tick() returns the scheduled tick instant. Using Instant::now()
+            // (the wake time) here makes a later tick that wakes a few
+            // microseconds earlier miss `last_sample + sampling_interval` and
+            // slip a whole sampler period (e.g. 1 s -> 1.1 s).
+            let now = tick.tick().await.into_std();
             let mut samplers = samplers.lock();
             let values = samplers
                 .iter_mut()

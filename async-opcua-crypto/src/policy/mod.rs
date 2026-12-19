@@ -7,10 +7,11 @@ pub use aes::AesDerivedKeys;
 
 use crate::{
     aes::key_exchange::{KeyExchange, NoneKeyExchange},
-    EncryptionState, PrivateKey, PublicKey,
+    DecryptionState, EncryptionState, PrivateKey, PublicKey,
 };
 
 /// Information about padding given by the policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PaddingInfo {
     /// Plain text block size.
     pub block_size: usize,
@@ -145,6 +146,14 @@ pub(crate) trait SecurityPolicyImpl {
         dst: &mut [u8],
     ) -> Result<usize, Error>;
 
+    /// Decrypt the chunk in `state` using `own_private_key`, verify its signature using
+    /// `remote_public_key`, and remove its padding.
+    fn asymmetric_decrypt_and_verify(
+        own_private_key: &Self::TPrivateKey,
+        remote_public_key: &Self::TPublicKey,
+        state: &mut DecryptionState<'_>,
+    ) -> Result<(), Error>;
+
     fn begin_key_exchange(role: SecureChannelRole) -> Box<dyn KeyExchange>;
 
     /// Sign the data in `data` using the signing key in `keys`, writing the result to
@@ -164,9 +173,22 @@ pub(crate) trait SecurityPolicyImpl {
         state: &mut EncryptionState<'_>,
     ) -> Result<usize, Error>;
 
-    /// Decrypt the data in `src` using `keys`, writing the result to `dst`.
-    fn symmetric_decrypt(keys: &AesDerivedKeys, src: &[u8], dst: &mut [u8])
-        -> Result<usize, Error>;
+    /// Verify the signature of a chunk in `state` that is signed but not encrypted.
+    fn symmetric_verify(
+        keys: &AesDerivedKeys,
+        state: &mut DecryptionState<'_>,
+    ) -> Result<(), Error> {
+        state.copy_unencrypted();
+        let (data, signature) = state.buffers_for_verification()?;
+        Self::symmetric_verify_signature(keys, data, signature)?;
+        state.set_verified_without_padding()
+    }
+
+    /// Decrypt the chunk in `state` using `keys`, verify its signature, and remove its padding.
+    fn symmetric_decrypt_and_verify(
+        keys: &AesDerivedKeys,
+        state: &mut DecryptionState<'_>,
+    ) -> Result<(), Error>;
 
     /// Get the length of the symmetric encryption key, in bytes.
     fn encrypting_key_length() -> usize;
@@ -287,14 +309,24 @@ impl SecurityPolicyImpl for NonePolicy {
         ))
     }
 
-    fn symmetric_decrypt(
-        _keys: &AesDerivedKeys,
-        _src: &[u8],
-        _dst: &mut [u8],
-    ) -> Result<usize, Error> {
+    fn asymmetric_decrypt_and_verify(
+        _own_private_key: &Self::TPrivateKey,
+        _remote_public_key: &Self::TPublicKey,
+        _state: &mut DecryptionState<'_>,
+    ) -> Result<(), Error> {
         Err(Error::new(
             StatusCode::BadInternalError,
-            "Cannot decrypt using security policy None",
+            "Cannot decrypt with the None security policy",
+        ))
+    }
+
+    fn symmetric_decrypt_and_verify(
+        _keys: &AesDerivedKeys,
+        _state: &mut DecryptionState<'_>,
+    ) -> Result<(), Error> {
+        Err(Error::new(
+            StatusCode::BadInternalError,
+            "Cannot decrypt with the None security policy",
         ))
     }
 

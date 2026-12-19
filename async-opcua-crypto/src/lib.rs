@@ -24,7 +24,7 @@ pub use certificate_validator::{
 };
 pub use policy::{AesDerivedKeys, PaddingInfo, SecureChannelRole};
 pub use security_policy::SecurityPolicy;
-pub use state::{EncryptionState, MESSAGE_SIZE_OFFSET};
+pub use state::{DecryptionState, EncryptionState, MESSAGE_SIZE_OFFSET};
 pub use thumbprint::Thumbprint;
 pub use user_identity::{
     legacy_decrypt_secret, legacy_encrypt_secret, verify_x509_identity_token,

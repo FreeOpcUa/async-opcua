@@ -497,9 +497,14 @@ impl Server {
             let mut tick = tokio::time::interval(Duration::from_millis(interval));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                tick.tick().await;
+                // Same as SyncSampler: tick() returns the scheduled tick
+                // instant. The wake time is a few microseconds later, so
+                // comparing wake times makes a publishing interval that is a
+                // whole number of polls (e.g. 1 s = 10 x 100 ms) slip one poll
+                // whenever a tick wakes slightly earlier than the last publish.
+                let now_instant = tick.tick().await.into_std();
 
-                context.subscriptions.periodic_tick(&context).await;
+                context.subscriptions.periodic_tick(now_instant, &context).await;
             }
         }
     }

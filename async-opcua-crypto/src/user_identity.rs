@@ -20,6 +20,7 @@ use opcua_types::{Error, IssuedIdentityToken, MessageSecurityMode};
 use tracing::{error, warn};
 
 use crate::policy::rsa::{OaepSha1, OaepSha256, Pkcs1v15, RsaAsymmetricEncryptionAlgorithm};
+use crate::SessionSignatureContext;
 
 use super::{PrivateKey, SecurityPolicy, X509};
 
@@ -307,31 +308,23 @@ pub(crate) fn legacy_secret_decrypt<T: RsaAsymmetricEncryptionAlgorithm>(
 }
 
 /// Verify that the X509 identity token supplied to a server contains a valid signature.
+///
+/// `token_security_policy` is the security policy of the user token policy, or of the
+/// endpoint if the token policy names none, and `server_nonce` is the nonce the server
+/// returned last. The data signed is described in [`SessionSignatureContext`].
 pub fn verify_x509_identity_token(
     token: &X509IdentityToken,
     user_token_signature: &SignatureData,
-    security_policy: SecurityPolicy,
-    server_cert: &X509,
+    token_security_policy: SecurityPolicy,
+    context: &SessionSignatureContext,
     server_nonce: &[u8],
 ) -> Result<(), Error> {
-    // Since it is not obvious at all from the spec what the user token signature is supposed to be, I looked
-    // at the internet for clues:
-    //
-    // https://stackoverflow.com/questions/46683342/securing-opensecurechannel-messages-and-x509identitytoken
-    // https://forum.prosysopc.com/forum/opc-ua/clarification-on-opensecurechannel-messages-and-x509identitytoken-specifications/
-    //
-    // These suggest that the signature is produced by appending the server nonce to the server certificate
-    // and signing with the user certificate's private key.
-    //
-    // This is the same as the standard handshake between client and server but using the identity cert. It would have been nice
-    // if the spec actually said this.
-
     let signing_cert = super::x509::X509::from_byte_string(&token.certificate_data)?;
+    let data = context.user_token_signature_data(token_security_policy, server_nonce)?;
     super::verify_signature_data(
         user_token_signature,
-        security_policy,
+        token_security_policy,
         &signing_cert,
-        server_cert,
-        server_nonce,
+        &data,
     )
 }

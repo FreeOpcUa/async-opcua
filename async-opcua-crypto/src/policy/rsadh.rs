@@ -158,6 +158,9 @@ pub(crate) trait RsaDhSecurityPolicy {
     type AsymmetricSignature: RsaAsymmetricSignatureAlgorithm;
     type AsymmetricEncryption: RsaAsymmetricEncryptionAlgorithm;
     type KeyDerivationHash: EagerHash;
+    /// The CertificateThumbprintAlgorithm, hashing certificates in the session handshake
+    /// signatures.
+    type CertificateThumbprintHash: digest::Digest;
     type Aead: AeadAlgorithm;
 }
 
@@ -224,6 +227,10 @@ impl<T: RsaDhSecurityPolicy + 'static> SecurityPolicyImpl for RsaDhPolicy<T> {
 
     fn secure_channel_enhancements() -> bool {
         true
+    }
+
+    fn certificate_thumbprint(certificate: &[u8]) -> Result<Vec<u8>, Error> {
+        Ok(<T::CertificateThumbprintHash as digest::Digest>::digest(certificate).to_vec())
     }
 
     fn asymmetric_padding_info(_remote_key_size: usize) -> Option<super::PaddingInfo> {
@@ -371,5 +378,6 @@ impl RsaDhSecurityPolicy for RsaDhAesGcm {
     type AsymmetricSignature = DsigRsaSha256;
     type AsymmetricEncryption = OaepSha256;
     type KeyDerivationHash = Sha256;
+    type CertificateThumbprintHash = Sha256;
     type Aead = Aes128Gcm;
 }

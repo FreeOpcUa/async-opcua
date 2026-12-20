@@ -223,6 +223,12 @@ impl SecurityPolicy {
         call_with_policy!(self, |T| { T::secure_channel_enhancements() })
     }
 
+    /// Hash a DER encoded certificate with the policy's CertificateThumbprintAlgorithm, as
+    /// the session handshake signatures do with the secure channel enhancements.
+    pub fn certificate_thumbprint(&self, certificate: &[u8]) -> Result<Vec<u8>, Error> {
+        call_with_policy!(self, |T| { T::certificate_thumbprint(certificate) })
+    }
+
     /// Begin a key exchange.
     /// The returned exchange object will provide a local nonce that should
     /// be sent to the other party in the secure channel negotiation.

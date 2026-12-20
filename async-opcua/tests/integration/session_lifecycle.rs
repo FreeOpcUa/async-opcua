@@ -21,7 +21,8 @@ use tokio::{
 };
 
 use crate::utils::{
-    client_user_token, default_client, hostname, read_value_id, test_server, Tester, TEST_COUNTER,
+    client_user_token, client_x509_token, default_client, hostname, read_value_id, test_server,
+    Tester, TEST_COUNTER,
 };
 
 /// Bind to get a free port, then let go of it, so nothing is listening there.
@@ -273,6 +274,25 @@ async fn secured_user_name_session_is_reactivated_after_connection_loss() {
         matches!(mode, SessionConnectMode::ReactivatedSession(_)),
         "got {mode:?}"
     );
+}
+
+/// With the secure channel enhancements, the client signature in the ActivateSession that
+/// moves the session covers the new channel, and the server checks it against that channel
+/// (Part 4, 6.1.8).
+#[tokio::test]
+async fn rsa_dh_session_is_reactivated_after_connection_loss() {
+    for identity_token in [client_user_token(), client_x509_token().unwrap()] {
+        let mode = reconnect_after_connection_loss(
+            SecurityPolicy::RsaDhAesGcm,
+            MessageSecurityMode::SignAndEncrypt,
+            identity_token,
+        )
+        .await;
+        assert!(
+            matches!(mode, SessionConnectMode::ReactivatedSession(_)),
+            "got {mode:?}"
+        );
+    }
 }
 
 async fn next_connect(

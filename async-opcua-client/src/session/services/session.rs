@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Duration};
 use opcua_core::{comms::url::hostname_from_url, trace_read_lock, ResponseMessage};
 use opcua_crypto::{
     self, legacy_encrypt_secret, random, CertificateStore, CertificateUsage,
-    CertificateValidationContext, PKey, SecurityPolicy, X509,
+    CertificateValidationContext, PKey, SecurityPolicy, SessionSignatureContext, X509,
 };
 use opcua_types::{
     ActivateSessionRequest, ActivateSessionResponse, AnonymousIdentityToken,
@@ -216,23 +216,27 @@ impl UARequest for CreateSession<'_> {
                 match (check_result, security_policy) {
                     (Ok(Some(cert)), SecurityPolicy::None) => Some(cert),
                     (Ok(Some(cert)), _) => {
-                        opcua_crypto::verify_signature_data(
-                            &response.server_signature,
-                            security_policy,
-                            &cert,
-                            self.client_certificate.as_ref().ok_or_else(|| {
-                                Error::new(
-                                    StatusCode::BadCertificateInvalid,
-                                    "Missing client certificate in request",
+                        let context = SessionSignatureContext {
+                            server_certificate: Some(cert.clone()),
+                            client_certificate: self.client_certificate.clone(),
+                            client_nonce: client_nonce.as_ref().to_vec(),
+                            ..channel.session_signature_context()
+                        };
+                        context
+                            .server_signature_data(security_policy, response.server_nonce.as_ref())
+                            .and_then(|data| {
+                                opcua_crypto::verify_signature_data(
+                                    &response.server_signature,
+                                    security_policy,
+                                    &cert,
+                                    &data,
                                 )
-                            })?,
-                            client_nonce.as_ref(),
-                        )
-                        .inspect_err(|e| {
-                            error!(
+                            })
+                            .inspect_err(|e| {
+                                error!(
                                 "Failed to verify server signature in create session response: {e}"
                             );
-                        })?;
+                            })?;
                         Some(cert)
                     }
                     (Err(e), SecurityPolicy::None) => {
@@ -262,6 +266,7 @@ impl UARequest for CreateSession<'_> {
             channel
                 .update_from_created_session(
                     &response.server_nonce,
+                    &client_nonce,
                     server_certificate,
                     &response.authentication_token,
                 )
@@ -438,6 +443,7 @@ impl ActivateSession {
         &self,
         remote_nonce: &ByteString,
         remote_cert: &Option<X509>,
+        signature_context: &SessionSignatureContext,
         security_mode: MessageSecurityMode,
         channel_security_policy: SecurityPolicy,
         certificate_store: &CertificateStore,
@@ -553,18 +559,14 @@ impl ActivateSession {
             }
             IdentityToken::X509(cert, private_key) => {
                 let nonce = remote_nonce.as_ref();
-                let server_cert = remote_cert;
-                let Some(server_cert) = &server_cert else {
+                if remote_cert.is_none() {
                     error!("Cannot create an X509IdentityToken because the remote server has no cert with which to create a signature");
                     return Err(Error::new(StatusCode::BadCertificateInvalid, "Cannot create an X509IdentityToken because the remote server has no cert with which to create a signature"));
-                };
+                }
 
-                let user_token_signature = opcua_crypto::create_signature_data(
-                    private_key,
-                    security_policy,
-                    &server_cert.as_byte_string(),
-                    &ByteString::from(&nonce),
-                )?;
+                let data = signature_context.user_token_signature_data(security_policy, nonce)?;
+                let user_token_signature =
+                    opcua_crypto::create_signature_data(private_key, security_policy, &data)?;
 
                 // Create identity token
                 let identity_token = X509IdentityToken {
@@ -607,6 +609,7 @@ impl ActivateSession {
         channel: &AsyncSecureChannel,
     ) -> Result<ActivateSessionRequest, Error> {
         let remote_nonce = channel.session_nonce();
+        let signature_context = channel.session_signature_context();
         let (remote_cert, security_policy, message_security_mode) = {
             let secure_channel = trace_read_lock!(channel.secure_channel);
             (
@@ -619,6 +622,7 @@ impl ActivateSession {
             .user_identity_token(
                 &remote_nonce,
                 &remote_cert,
+                &signature_context,
                 message_security_mode,
                 security_policy,
                 channel.certificate_store(),
@@ -636,14 +640,6 @@ impl ActivateSession {
                     ));
                 };
 
-                let Some(server_cert) = remote_cert else {
-                    error!("Cannot sign server certificate because server cert is null");
-                    return Err(Error::new(
-                        StatusCode::BadUnexpectedError,
-                        "Cannot sign request, missing server certificate",
-                    ));
-                };
-
                 let server_nonce = remote_nonce;
                 if server_nonce.is_null_or_empty() {
                     error!("Cannot sign server certificate because server nonce is empty");
@@ -653,13 +649,9 @@ impl ActivateSession {
                     ));
                 }
 
-                let server_cert = server_cert.as_byte_string();
-                opcua_crypto::create_signature_data(
-                    &client_pkey,
-                    security_policy,
-                    &server_cert,
-                    &server_nonce,
-                )?
+                let data = signature_context
+                    .client_signature_data(security_policy, server_nonce.as_ref())?;
+                opcua_crypto::create_signature_data(&client_pkey, security_policy, &data)?
             }
         };
 

@@ -11,7 +11,8 @@ use tracing::{error, trace};
 
 use opcua_crypto::{
     CertificateStore, ChunkContext, DecryptionState, EncryptionState, KeyExchange, KeySize,
-    PaddingInfo, PrivateKey, PublicKey, SecureChannelRole, SecurityPolicy, SymmetricKeys, X509,
+    PaddingInfo, PrivateKey, PublicKey, SecureChannelRole, SecurityPolicy, SessionSignatureContext,
+    SymmetricKeys, X509,
 };
 use opcua_types::{
     status_code::StatusCode, ByteString, ChannelSecurityToken, ContextOwned, DateTime,
@@ -255,6 +256,22 @@ impl SecureChannel {
     /// enhancements, or the channel is not open yet.
     pub fn channel_thumbprint(&self) -> Option<Vec<u8>> {
         self.channel_binding.lock().thumbprint.clone()
+    }
+
+    /// Create a partial session signature context with the parts available in the
+    /// channel. The remaining parts must be provided by the session.
+    pub fn session_signature_context(&self) -> SessionSignatureContext {
+        let (server_channel_certificate, client_channel_certificate) = match self.role {
+            SecureChannelRole::Client => (self.remote_cert.clone(), self.cert.clone()),
+            SecureChannelRole::Server => (self.cert.clone(), self.remote_cert.clone()),
+        };
+        SessionSignatureContext {
+            channel_thumbprint: self.channel_thumbprint().unwrap_or_default(),
+            server_channel_certificate,
+            client_channel_certificate,
+            security_mode: self.security_mode,
+            ..Default::default()
+        }
     }
 
     /// Set the ID of the secure channel, this is chosen by the server.

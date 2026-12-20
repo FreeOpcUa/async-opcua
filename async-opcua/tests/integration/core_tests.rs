@@ -540,6 +540,16 @@ async fn connect_basic128rsa15_with_x509_token() {
 }
 
 #[tokio::test]
+async fn connect_rsa_dh_aes_gcm_with_x509_token() {
+    conn_test(
+        SecurityPolicy::RsaDhAesGcm,
+        MessageSecurityMode::SignAndEncrypt,
+        client_x509_token().unwrap(),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn connect_basic128rsa_15_with_invalid_token() {
     let mut tester = Tester::new_default_server(true).await;
     let (_, handle) = tester
@@ -591,13 +601,29 @@ async fn x509_token_policy_test(
     advertised_policy_uri: UAString,
     client_signing_policy: Option<SecurityPolicy>,
 ) -> Result<(), StatusCode> {
+    x509_token_policy_test_on(
+        SecurityPolicy::Basic256Sha256,
+        MessageSecurityMode::SignAndEncrypt,
+        advertised_policy_uri,
+        client_signing_policy,
+    )
+    .await
+}
+
+/// [`x509_token_policy_test`] on an endpoint with the given security policy and mode.
+async fn x509_token_policy_test_on(
+    endpoint_policy: SecurityPolicy,
+    endpoint_mode: MessageSecurityMode,
+    advertised_policy_uri: UAString,
+    client_signing_policy: Option<SecurityPolicy>,
+) -> Result<(), StatusCode> {
     let server = test_server()
         .add_endpoint(
             "x509_token_policy",
             (
                 "/x509_token_policy",
-                SecurityPolicy::Basic256Sha256,
-                MessageSecurityMode::SignAndEncrypt,
+                endpoint_policy,
+                endpoint_mode,
                 &[] as &[&str],
             ),
         )
@@ -654,6 +680,48 @@ async fn x509_token_with_empty_policy_uri_uses_the_endpoint_policy() {
 async fn x509_token_with_null_policy_uri_rejects_another_policy() {
     let res =
         x509_token_policy_test(UAString::null(), Some(SecurityPolicy::Aes256Sha256RsaPss)).await;
+    assert_eq!(res, Err(StatusCode::BadSecurityChecksFailed));
+}
+
+/// The user token signature covers the channel when the token policy has the secure
+/// channel enhancements (Part 4, Table 101).
+#[tokio::test]
+async fn x509_token_with_rsa_dh_policy_on_an_rsa_dh_endpoint() {
+    x509_token_policy_test_on(
+        SecurityPolicy::RsaDhAesGcm,
+        MessageSecurityMode::Sign,
+        UAString::null(),
+        None,
+    )
+    .await
+    .unwrap();
+}
+
+/// Without a secure channel, a token policy with the enhancements signs only the nonces
+/// and the server certificate (Part 4, Table 101).
+#[tokio::test]
+async fn x509_token_with_rsa_dh_policy_on_a_none_endpoint() {
+    x509_token_policy_test_on(
+        SecurityPolicy::None,
+        MessageSecurityMode::None,
+        SecurityPolicy::RsaDhAesGcm.to_uri().into(),
+        None,
+    )
+    .await
+    .unwrap();
+}
+
+/// A signature over the legacy data is rejected when the token policy has the
+/// enhancements.
+#[tokio::test]
+async fn x509_token_signed_with_a_legacy_policy_is_rejected_by_an_rsa_dh_policy() {
+    let res = x509_token_policy_test_on(
+        SecurityPolicy::RsaDhAesGcm,
+        MessageSecurityMode::Sign,
+        UAString::null(),
+        Some(SecurityPolicy::Basic256Sha256),
+    )
+    .await;
     assert_eq!(res, Err(StatusCode::BadSecurityChecksFailed));
 }
 

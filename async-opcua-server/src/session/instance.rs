@@ -11,7 +11,8 @@ use crate::authenticator::UserToken;
 use crate::identity_token::IdentityToken;
 use crate::info::ServerInfo;
 use crate::node_manager::{BrowseContinuationPoint, QueryContinuationPoint};
-use opcua_crypto::{PrivateKey, X509};
+use opcua_core::comms::secure_channel::SecureChannel;
+use opcua_crypto::{PrivateKey, SessionSignatureContext, X509};
 use opcua_types::{
     ApplicationDescription, ByteString, MessageSecurityMode, NodeId, StatusCode, UAString,
 };
@@ -38,6 +39,8 @@ pub struct Session {
     pub(super) authentication_token: NodeId,
     /// Session nonce
     session_nonce: ByteString,
+    /// The client nonce from CreateSession, which the session handshake signatures cover.
+    client_nonce: ByteString,
     /// Session name (supplied by client)
     session_name: UAString,
     /// Session timeout
@@ -95,6 +98,7 @@ impl Session {
         server_certificate: Option<X509>,
         server_private_key: Option<PrivateKey>,
         session_nonce: ByteString,
+        client_nonce: ByteString,
         session_name: UAString,
         application_description: ApplicationDescription,
         message_security_mode: MessageSecurityMode,
@@ -110,6 +114,7 @@ impl Session {
             server_private_key,
             authentication_token,
             session_nonce,
+            client_nonce,
             session_name,
             session_timeout: if session_timeout == 0 {
                 Duration::from_millis(info.config.max_session_timeout_ms)
@@ -242,6 +247,17 @@ impl Session {
     /// Get the session nonce.
     pub fn session_nonce(&self) -> &ByteString {
         &self.session_nonce
+    }
+
+    /// What the session handshake signatures for a request to this session on `channel`
+    /// cover, apart from the session nonce.
+    pub(crate) fn signature_context(&self, channel: &SecureChannel) -> SessionSignatureContext {
+        SessionSignatureContext {
+            server_certificate: self.server_certificate.clone(),
+            client_certificate: self.client_certificate.clone(),
+            client_nonce: self.client_nonce.as_ref().to_vec(),
+            ..channel.session_signature_context()
+        }
     }
 
     /// Whether this session is activated.

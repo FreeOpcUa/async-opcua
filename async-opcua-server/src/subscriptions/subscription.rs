@@ -565,7 +565,8 @@ impl Subscription {
             UpdateStateAction::SubscriptionCreated => TickResult::None,
             UpdateStateAction::SubscriptionExpired => {
                 debug!("Subscription status change to closed / timeout");
-                self.monitored_items.clear();
+                // The monitored items are kept here: the caller drains them, to remove them from
+                // the subscription cache and the node managers as well.
                 self.pending_triggered_items.clear();
                 // The standard states to send a status change notification here,
                 // but it seems mostly meaningless, because this only happens if there
@@ -1023,8 +1024,9 @@ mod tests {
         assert_eq!(res, TickResult::Expired);
         assert_eq!(sub.state, SubscriptionState::Closed);
         assert!(msgs.is_empty());
-        assert!(sub.is_empty());
         assert!(sub.ready_to_remove());
+        // The caller can still collect the monitored items, to remove them everywhere else.
+        assert_eq!(sub.drain().count(), 1);
     }
 
     #[test]

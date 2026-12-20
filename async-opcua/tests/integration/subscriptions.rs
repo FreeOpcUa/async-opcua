@@ -12,6 +12,7 @@ use opcua::{
         address_space::{AccessLevel, VariableBuilder},
         diagnostics::NamespaceMetadata,
         node_manager::memory::simple_node_manager,
+        ServerHandle,
     },
     types::{
         AttributeId, DataTypeId, DataValue, MonitoredItemCreateRequest, MonitoredItemModifyRequest,
@@ -24,7 +25,7 @@ use opcua_client::{
         CreateMonitoredItems, CreateSubscription, DeleteSubscriptions, Publish, Republish,
         TransferSubscriptions,
     },
-    IdentityToken, SessionConnectMode, SessionPollResult, Subscription, UARequest,
+    IdentityToken, Session, SessionConnectMode, SessionPollResult, Subscription, UARequest,
 };
 use opcua_core_namespace::events::{
     AuditHistoryBulkInsertEventType, AuditSecurityEventType, ProgressEventType,
@@ -1116,6 +1117,94 @@ async fn test_event_subscriptions() {
         Variant::from(DateTime::from_timestamp(10_000, 0).unwrap()),
         evt[3]
     );
+}
+
+/// Number of monitored items the server still notifies when the value of `id` changes.
+fn notified_items(handle: &ServerHandle, id: &NodeId) -> usize {
+    let mut notifier = handle.subscriptions().data_notifier();
+    let batch = notifier.notify_for(id, AttributeId::Value);
+    batch.map_or(0, |batch| batch.entries().count())
+}
+
+async fn wait_for_no_notified_items(handle: &ServerHandle, id: &NodeId) {
+    timeout(Duration::from_secs(10), async {
+        while notified_items(handle, id) > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("monitored items were left in the subscription cache");
+}
+
+/// Creates a variable, and a short lived subscription with one data change item on it.
+async fn monitor_new_variable(
+    tester: &Tester,
+    nm: &TestNodeManager,
+    session: &Session,
+) -> (u32, NodeId) {
+    let id = nm.inner().next_node_id();
+    nm.inner().add_node(
+        nm.address_space(),
+        tester.handle.type_tree(),
+        VariableBuilder::new(&id, "LeakVar", "LeakVar")
+            .value(0)
+            .data_type(DataTypeId::Int32)
+            .access_level(AccessLevel::CURRENT_READ)
+            .user_access_level(AccessLevel::CURRENT_READ)
+            .build()
+            .into(),
+        &ObjectId::ObjectsFolder.into(),
+        &ReferenceTypeId::Organizes.into(),
+        Some(&VariableTypeId::BaseDataVariableType.into()),
+        Vec::new(),
+    );
+
+    let (notifs, _data, _) = ChannelNotifications::new();
+    // The subscription expires after 3 * 2 publishing intervals with no Publish request.
+    let sub_id = session
+        .create_subscription(Duration::from_millis(100), 6, 2, 1000, 0, true, notifs)
+        .await
+        .unwrap();
+    let res = session
+        .create_monitored_items(sub_id, TimestampsToReturn::Both, vec![id.clone().into()])
+        .await
+        .unwrap();
+    assert_eq!(res[0].result.status_code, StatusCode::Good);
+    assert_eq!(notified_items(&tester.handle, &id), 1);
+
+    (sub_id, id)
+}
+
+#[tokio::test]
+async fn deleted_subscription_leaves_no_monitored_item() {
+    let (tester, nm, session) = setup().await;
+    let (sub_id, id) = monitor_new_variable(&tester, &nm, &session).await;
+
+    session.delete_subscription(sub_id).await.unwrap();
+
+    wait_for_no_notified_items(&tester.handle, &id).await;
+}
+
+#[tokio::test]
+async fn expired_subscription_leaves_no_monitored_item() {
+    let mut tester = Tester::new_custom_client(test_server(), default_client(0, false)).await;
+    let nm = tester
+        .handle
+        .node_managers()
+        .get_of_type::<TestNodeManager>()
+        .unwrap();
+    let (session, event_loop) = tester.connect_default().await.unwrap();
+    let task = event_loop.spawn();
+    timeout(Duration::from_secs(2), session.wait_for_connection())
+        .await
+        .unwrap();
+    let (_, id) = monitor_new_variable(&tester, &nm, &session).await;
+
+    // Drop the connection without CloseSession: no Publish request comes anymore.
+    task.abort();
+    let _ = task.await;
+
+    wait_for_no_notified_items(&tester.handle, &id).await;
 }
 
 /// A client that goes away without CloseSession leaves its session to expire. No Publish request

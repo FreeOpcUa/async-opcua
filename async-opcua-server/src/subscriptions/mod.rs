@@ -92,6 +92,24 @@ struct SubscriptionCacheInner {
     monitored_items: HashMap<MonitoredItemKey, HashMap<MonitoredItemHandle, MonitoredItemEntry>>,
 }
 
+impl SubscriptionCacheInner {
+    /// Remove deleted monitored items from the lookup table used to distribute notifications.
+    fn remove_monitored_items<'a>(
+        &mut self,
+        items: impl IntoIterator<Item = &'a MonitoredItemRef>,
+    ) {
+        for rf in items {
+            let key = MonitoredItemKeyRef {
+                id: rf.node_id().into(),
+                attribute_id: rf.attribute(),
+            };
+            if let Some(it) = self.monitored_items.get_mut(&key) {
+                it.remove(&rf.handle());
+            }
+        }
+    }
+}
+
 /// Structure storing all subscriptions and monitored items on the server.
 /// Used to notify users of changes.
 ///
@@ -134,23 +152,37 @@ impl SubscriptionCache {
         // be more efficient, and would be more responsive.
         let mut to_delete = Vec::new();
         let mut items_to_delete = Vec::new();
+        let mut expired_subscriptions = Vec::new();
         {
             let now = Utc::now();
             let now_instant = Instant::now();
             let lck = trace_read_lock!(self.inner);
             for (session_id, sub) in lck.session_subscriptions.iter() {
                 let mut sub_lck = sub.lock();
-                items_to_delete.push((
-                    sub_lck.session().clone(),
-                    sub_lck.tick(&now, now_instant, TickReason::TickTimerFired),
-                ));
+                let subscription_ids = sub_lck.subscription_ids();
+                let items = sub_lck.tick(&now, now_instant, TickReason::TickTimerFired);
+                expired_subscriptions.extend(
+                    subscription_ids
+                        .into_iter()
+                        .filter(|id| !sub_lck.contains(*id)),
+                );
+                if !items.is_empty() {
+                    items_to_delete.push((sub_lck.session().clone(), items));
+                }
                 if sub_lck.is_ready_to_delete() {
                     to_delete.push(*session_id);
                 }
             }
         }
-        if !to_delete.is_empty() {
+        if !to_delete.is_empty() || !expired_subscriptions.is_empty() || !items_to_delete.is_empty()
+        {
             let mut lck = trace_write_lock!(self.inner);
+            for id in expired_subscriptions {
+                lck.subscription_to_session.remove(&id);
+            }
+            for (_, items) in &items_to_delete {
+                lck.remove_monitored_items(items);
+            }
             for id in to_delete {
                 lck.session_subscriptions.remove(&id);
             }
@@ -588,17 +620,7 @@ impl SubscriptionCache {
                 continue;
             }
 
-            for rf in item_res {
-                if rf.attribute() == AttributeId::EventNotifier {
-                    let key = MonitoredItemKeyRef {
-                        id: rf.node_id().into(),
-                        attribute_id: rf.attribute(),
-                    };
-                    if let Some(it) = lck.monitored_items.get_mut(&key) {
-                        it.remove(&rf.handle());
-                    }
-                }
-            }
+            lck.remove_monitored_items(item_res);
         }
 
         Ok(result)

@@ -249,13 +249,17 @@ impl SubscriptionState {
     /// number the next message will carry, and the client recovers the messages in between with Republish. A
     /// Publish response lost with its transport (the request was answered on a connection that died) is the case:
     /// the session reactivates, the server keeps the message in its retransmission queue, and without Republish its
-    /// value never arrives. The first message of a subscription only sets the mark.
+    /// value never arrives. The first message of a subscription only sets the mark. A subscription this state does
+    /// not hold, such as one deleted while its Publish response was in flight, records nothing.
     pub(crate) fn missed_before(
         &mut self,
         subscription_id: u32,
         notification: &NotificationMessage,
         available: &[u32],
     ) -> Vec<u32> {
+        if !self.subscriptions.contains_key(&subscription_id) {
+            return Vec::new();
+        }
         let has_data = notification
             .notification_data
             .as_ref()
@@ -294,6 +298,15 @@ impl SubscriptionState {
             .notification_data
             .as_ref()
             .is_some_and(|v| !v.is_empty());
+        if !self.subscriptions.contains_key(&subscription_id) {
+            if has_data {
+                tracing::warn!(
+                    "Received notification for unknown subscription {}",
+                    subscription_id
+                );
+            }
+            return;
+        }
         if has_data {
             let delivered = self
                 .delivered_sequence_numbers
@@ -315,11 +328,6 @@ impl SubscriptionState {
         }
         if let Some(sub) = self.subscriptions.get_mut(&subscription_id) {
             sub.on_notification(notification);
-        } else if has_data {
-            tracing::warn!(
-                "Received notification for unknown subscription {}",
-                subscription_id
-            );
         }
     }
 
@@ -387,13 +395,42 @@ mod sequence_tests {
     };
 
     use super::SubscriptionState;
-    use crate::session::services::subscriptions::PublishLimits;
+    use crate::session::services::subscriptions::{
+        MonitoredItemMap, OnSubscriptionNotificationCore, PublishLimits, Subscription,
+    };
 
     const SUBSCRIPTION: u32 = 1;
+    const OTHER_SUBSCRIPTION: u32 = 2;
+
+    struct Ignore;
+
+    impl OnSubscriptionNotificationCore for Ignore {
+        fn on_subscription_notification(
+            &mut self,
+            _: NotificationMessage,
+            _: MonitoredItemMap<'_>,
+        ) {
+        }
+    }
+
+    fn subscription(subscription_id: u32) -> Subscription {
+        Subscription::new(
+            subscription_id,
+            Duration::from_millis(100),
+            30,
+            10,
+            0,
+            0,
+            true,
+            Box::new(Ignore),
+        )
+    }
 
     fn state() -> SubscriptionState {
         let (limits_tx, _) = tokio::sync::watch::channel(PublishLimits::new());
-        SubscriptionState::new(Duration::from_millis(100), limits_tx)
+        let mut state = SubscriptionState::new(Duration::from_millis(100), limits_tx);
+        state.add_subscription(subscription(SUBSCRIPTION));
+        state
     }
 
     fn data(sequence_number: u32) -> NotificationMessage {
@@ -484,5 +521,45 @@ mod sequence_tests {
         state.handle_notification(SUBSCRIPTION, data(2));
 
         assert_eq!(acknowledged(&mut state), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn a_notification_for_an_unknown_subscription_leaves_no_history() {
+        let mut state = state();
+        assert!(state
+            .missed_before(OTHER_SUBSCRIPTION, &data(5), &[4, 5])
+            .is_empty());
+        state.handle_notification(OTHER_SUBSCRIPTION, data(5));
+        assert!(acknowledged(&mut state).is_empty());
+
+        state.add_subscription(subscription(OTHER_SUBSCRIPTION));
+        state.handle_notification(OTHER_SUBSCRIPTION, data(5));
+        assert_eq!(acknowledged(&mut state), vec![5]);
+    }
+
+    #[test]
+    fn a_subscription_reusing_a_deleted_id_starts_without_history() {
+        let mut state = state();
+        state.missed_before(SUBSCRIPTION, &data(7), &[7]);
+        state.handle_notification(SUBSCRIPTION, data(7));
+        state.delete_subscription(SUBSCRIPTION);
+        acknowledged(&mut state);
+
+        // A Publish response that raced the deletion.
+        assert!(state
+            .missed_before(SUBSCRIPTION, &data(8), &[7, 8])
+            .is_empty());
+        state.handle_notification(SUBSCRIPTION, data(8));
+
+        state.add_subscription(subscription(SUBSCRIPTION));
+        assert!(state.missed_before(SUBSCRIPTION, &data(1), &[1]).is_empty());
+        state.handle_notification(SUBSCRIPTION, data(1));
+        state.handle_notification(SUBSCRIPTION, data(8));
+        assert_eq!(acknowledged(&mut state), vec![1, 8]);
+        // 8 was heard before the new subscription's first message, so a later gap is measured from 1.
+        assert_eq!(
+            state.missed_before(SUBSCRIPTION, &data(4), &[2, 3, 4]),
+            vec![2, 3]
+        );
     }
 }

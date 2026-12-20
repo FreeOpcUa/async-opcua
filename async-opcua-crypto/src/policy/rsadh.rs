@@ -16,8 +16,11 @@ use crate::{
         },
         SecurityPolicyImpl,
     },
-    symmetric::calculate_cipher_text_size,
-    AesDerivedKeys, DecryptionState, EncryptionState, KeySize, PrivateKey, PublicKey,
+    symmetric::{
+        calculate_cipher_text_size,
+        key_exchange::{RsaDiffieHellman, FFDHE3072},
+    },
+    DecryptionState, EncryptionState, KeySize, PrivateKey, PublicKey, SymmetricKeys,
 };
 
 pub(crate) struct RsaDhPolicy<T> {
@@ -207,7 +210,7 @@ impl<T: RsaDhSecurityPolicy + 'static> SecurityPolicyImpl for RsaDhPolicy<T> {
     }
 
     fn nonce_length() -> usize {
-        384
+        FFDHE3072.nonce_length()
     }
 
     fn plain_text_block_size() -> usize {
@@ -285,11 +288,11 @@ impl<T: RsaDhSecurityPolicy + 'static> SecurityPolicyImpl for RsaDhPolicy<T> {
     }
 
     fn begin_key_exchange(role: super::SecureChannelRole) -> Box<dyn crate::KeyExchange> {
-        todo!()
+        Box::new(RsaDiffieHellman::<T>::new(role))
     }
 
     fn symmetric_sign_and_encrypt(
-        keys: &AesDerivedKeys,
+        keys: &SymmetricKeys,
         state: &mut EncryptionState<'_>,
     ) -> Result<usize, Error> {
         let iv = state.context().chunk_iv(&keys.initialization_vector)?;
@@ -306,7 +309,7 @@ impl<T: RsaDhSecurityPolicy + 'static> SecurityPolicyImpl for RsaDhPolicy<T> {
     }
 
     fn symmetric_decrypt_and_verify(
-        keys: &AesDerivedKeys,
+        keys: &SymmetricKeys,
         state: &mut DecryptionState<'_>,
     ) -> Result<(), Error> {
         let iv = state.context().chunk_iv(&keys.initialization_vector)?;
@@ -324,14 +327,14 @@ impl<T: RsaDhSecurityPolicy + 'static> SecurityPolicyImpl for RsaDhPolicy<T> {
     }
 
     /// In `Sign` mode the whole chunk is associated data, and the plain text is empty.
-    fn symmetric_sign(keys: &AesDerivedKeys, state: &mut EncryptionState<'_>) -> Result<(), Error> {
+    fn symmetric_sign(keys: &SymmetricKeys, state: &mut EncryptionState<'_>) -> Result<(), Error> {
         let iv = state.context().chunk_iv(&keys.initialization_vector)?;
         let (data, tag) = state.buffers_for_signing();
         T::Aead::seal(keys.encryption_key.value(), &iv, data, &[], &mut [], tag)
     }
 
     fn symmetric_verify(
-        keys: &AesDerivedKeys,
+        keys: &SymmetricKeys,
         state: &mut DecryptionState<'_>,
     ) -> Result<(), Error> {
         let iv = state.context().chunk_iv(&keys.initialization_vector)?;

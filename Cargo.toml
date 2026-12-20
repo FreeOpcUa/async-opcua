@@ -55,6 +55,7 @@ aes = "^0.9.1"
 aes-gcm = "^0.11.1"
 cbc = "^0.2.1"
 const-oid = { version = "^0.10", features = ["db"] }
+crypto-bigint = { version = "^0.7.11", features = ["zeroize"] }
 hkdf = "^0.13"
 hmac = "^0.13.0"
 rand = "^0.10.1"

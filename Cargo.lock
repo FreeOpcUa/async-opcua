@@ -259,6 +259,7 @@ dependencies = [
  "cbc",
  "chrono",
  "const-oid",
+ "crypto-bigint",
  "crypto-common 0.2.2",
  "digest 0.11.3",
  "gethostname",

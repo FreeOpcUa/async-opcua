@@ -31,6 +31,7 @@ aes = { workspace = true }
 aes-gcm = { workspace = true }
 cbc = { workspace = true }
 const-oid = { workspace = true }
+crypto-bigint = { workspace = true }
 crypto-common = { workspace = true }
 hmac = { workspace = true }
 rand = { workspace = true }

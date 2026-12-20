@@ -18,7 +18,7 @@ use crate::{
 
 use super::random;
 
-use crate::policy::{rsa::*, AesDerivedKeys, NonePolicy};
+use crate::policy::{rsa::*, NonePolicy, SymmetricKeys};
 
 macro_rules! call_with_policy {
     (_inner $r:expr, $($p:ident: $ty:ty,)+ |$x:ident| $t:tt) => {
@@ -331,7 +331,7 @@ impl SecurityPolicy {
     /// Verify the signature of a chunk in `state` that is signed but not encrypted.
     pub fn symmetric_verify(
         &self,
-        keys: &AesDerivedKeys,
+        keys: &SymmetricKeys,
         state: &mut DecryptionState<'_>,
     ) -> Result<(), Error> {
         call_with_policy!(self, |T| { T::symmetric_verify(keys, state) })
@@ -340,7 +340,7 @@ impl SecurityPolicy {
     /// Decrypt the chunk in `state`, verify its signature, and remove its padding.
     pub fn symmetric_decrypt_and_verify(
         &self,
-        keys: &AesDerivedKeys,
+        keys: &SymmetricKeys,
         state: &mut DecryptionState<'_>,
     ) -> Result<(), Error> {
         call_with_policy!(self, |T| { T::symmetric_decrypt_and_verify(keys, state) })
@@ -350,7 +350,7 @@ impl SecurityPolicy {
     /// by the security policy. Signature is stored in the supplied `signature` argument.
     pub fn symmetric_sign(
         &self,
-        keys: &AesDerivedKeys,
+        keys: &SymmetricKeys,
         state: &mut EncryptionState<'_>,
     ) -> Result<(), Error> {
         call_with_policy!(self, |T| { T::symmetric_sign(keys, state) })
@@ -359,7 +359,7 @@ impl SecurityPolicy {
     /// Encrypt the supplied data using the supplied key storing the result in the destination.
     pub fn symmetric_sign_and_encrypt(
         &self,
-        keys: &AesDerivedKeys,
+        keys: &SymmetricKeys,
         state: &mut EncryptionState<'_>,
     ) -> Result<usize, Error> {
         call_with_policy!(self, |T| { T::symmetric_sign_and_encrypt(keys, state) })

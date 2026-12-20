@@ -4,7 +4,7 @@ pub(crate) mod aes;
 pub(crate) mod rsa;
 pub(crate) mod rsadh;
 
-pub use aes::AesDerivedKeys;
+pub use aes::SymmetricKeys;
 
 use crate::{
     symmetric::key_exchange::{KeyExchange, NoneKeyExchange},
@@ -159,23 +159,21 @@ pub(crate) trait SecurityPolicyImpl {
 
     /// Sign the data in `data` using the signing key in `keys`, writing the result to
     /// `signature`.
-    fn symmetric_sign(keys: &AesDerivedKeys, state: &mut EncryptionState<'_>) -> Result<(), Error>;
+    fn symmetric_sign(keys: &SymmetricKeys, state: &mut EncryptionState<'_>) -> Result<(), Error>;
 
     /// Sign and encrypt the data in `state` using `keys`.
     fn symmetric_sign_and_encrypt(
-        keys: &AesDerivedKeys,
+        keys: &SymmetricKeys,
         state: &mut EncryptionState<'_>,
     ) -> Result<usize, Error>;
 
     /// Verify the signature of a chunk in `state` that is signed but not encrypted.
-    fn symmetric_verify(
-        keys: &AesDerivedKeys,
-        state: &mut DecryptionState<'_>,
-    ) -> Result<(), Error>;
+    fn symmetric_verify(keys: &SymmetricKeys, state: &mut DecryptionState<'_>)
+        -> Result<(), Error>;
 
     /// Decrypt the chunk in `state` using `keys`, verify its signature, and remove its padding.
     fn symmetric_decrypt_and_verify(
-        keys: &AesDerivedKeys,
+        keys: &SymmetricKeys,
         state: &mut DecryptionState<'_>,
     ) -> Result<(), Error>;
 
@@ -310,7 +308,7 @@ impl SecurityPolicyImpl for NonePolicy {
     }
 
     fn symmetric_decrypt_and_verify(
-        _keys: &AesDerivedKeys,
+        _keys: &SymmetricKeys,
         _state: &mut DecryptionState<'_>,
     ) -> Result<(), Error> {
         Err(Error::new(
@@ -320,7 +318,7 @@ impl SecurityPolicyImpl for NonePolicy {
     }
 
     fn symmetric_sign_and_encrypt(
-        _keys: &AesDerivedKeys,
+        _keys: &SymmetricKeys,
         _state: &mut EncryptionState<'_>,
     ) -> Result<usize, Error> {
         Err(Error::new(
@@ -330,7 +328,7 @@ impl SecurityPolicyImpl for NonePolicy {
     }
 
     fn symmetric_sign(
-        _keys: &AesDerivedKeys,
+        _keys: &SymmetricKeys,
         _state: &mut EncryptionState<'_>,
     ) -> Result<(), Error> {
         Err(Error::new(
@@ -340,7 +338,7 @@ impl SecurityPolicyImpl for NonePolicy {
     }
 
     fn symmetric_verify(
-        _keys: &AesDerivedKeys,
+        _keys: &SymmetricKeys,
         _state: &mut DecryptionState<'_>,
     ) -> Result<(), Error> {
         Err(Error::new(

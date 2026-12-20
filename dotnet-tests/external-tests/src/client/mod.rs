@@ -18,7 +18,7 @@ pub struct ClientTestState {
 impl ClientTestState {
     pub async fn new() -> Self {
         let (server, server_loop) = spawn_proc(
-            "dotnet-tests/TestServer/bin/Debug/net8.0/TestServer",
+            "dotnet-tests/TestServer/bin/Debug/net10.0/TestServer",
             "dotnet-tests/TestServer.Config.xml",
         );
         let handle = tokio::task::spawn(server_loop.run());

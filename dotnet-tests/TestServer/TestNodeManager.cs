@@ -1,4 +1,4 @@
-using System.Buffers.Text;
+﻿using System.Buffers.Text;
 using Common;
 using Opc.Ua;
 using Opc.Ua.Server;
@@ -7,7 +7,9 @@ public class TestNodeManager : CustomNodeManager2
 {
     private uint nextId;
 
-    public TestNodeManager(IServerInternal server) : base(server, "opc.tcp://rust.test.localhost")
+    public const string NamespaceUri = "opc.tcp://rust.test.localhost";
+
+    public TestNodeManager(IServerInternal server) : base(server, NamespaceUri)
     {
         SystemContext.NodeIdFactory = this;
     }
@@ -24,14 +26,14 @@ public class TestNodeManager : CustomNodeManager2
 
     public void UpdateValue(ChangeValueMessage message)
     {
-        var nodeId = NodeId.Parse(message.NodeId);
+        var nodeId = NodeId.Parse(message.NodeId!);
         var bytes = Convert.FromBase64String(message.Value!);
 
         var variant = new BinaryDecoder(bytes, Server.MessageContext).ReadVariant("");
 
         var vb = PredefinedNodes[nodeId];
         if (vb is not BaseDataVariableState state) throw new Exception("Not a variable");
-        state.Value = variant.Value;
+        state.Value = variant;
         state.Timestamp = DateTime.UtcNow;
         state.StatusCode = StatusCodes.Good;
         state.ClearChangeMasks(SystemContext, false);
@@ -52,12 +54,12 @@ public class TestNodeManager : CustomNodeManager2
 
         var varEuInfo = CreateVariable("VarEuInfo", DataTypeIds.EUInformation,
             typeDefinitionId: VariableTypeIds.PropertyType);
-        varEuInfo.Value = new EUInformation
+        varEuInfo.Value = Variant.FromStructure(new EUInformation
         {
             NamespaceUri = "opc.tcp://test.localhost",
-            DisplayName = "Degrees C",
-            Description = "Temperature degrees Celsius",
-        };
+            DisplayName = new LocalizedText("Degrees C"),
+            Description = new LocalizedText("Temperature degrees Celsius"),
+        });
         AddNodeRelation(varEuInfo, root, ReferenceTypeIds.HasComponent);
 
         var mHello = new MethodState(null)
@@ -65,10 +67,11 @@ public class TestNodeManager : CustomNodeManager2
             NodeId = new NodeId("EchoMethod", NamespaceIndex),
             BrowseName = new QualifiedName("EchoMethod", NamespaceIndex)
         };
-        mHello.DisplayName = mHello.BrowseName.Name;
-        mHello.InputArguments = new PropertyState<Argument[]>(mHello);
+        mHello.DisplayName = new LocalizedText(mHello.BrowseName.Name);
+        // PropertyState.Construct makes an untyped property, so typed ones need a builder.
+        mHello.InputArguments = PropertyState<ArrayOf<Argument>>.With<StructureBuilder<Argument>>(mHello);
         mHello.InputArguments.NodeId = GenerateNodeId();
-        mHello.OutputArguments = new PropertyState<Argument[]>(mHello);
+        mHello.OutputArguments = PropertyState<ArrayOf<Argument>>.With<StructureBuilder<Argument>>(mHello);
         mHello.OutputArguments.NodeId = GenerateNodeId();
         mHello.InputArguments.Value = [
             new Argument("Thing", DataTypeIds.String, ValueRanks.Scalar, "Thing to echo"),
@@ -82,7 +85,7 @@ public class TestNodeManager : CustomNodeManager2
             {
                 return new ServiceResult(StatusCodes.BadInvalidArgument);
             }
-            var m = args[0] as string;
+            var m = args[0].GetString();
 
             outArgs[0] = $"Echo: {m}";
 
@@ -110,7 +113,7 @@ public class TestNodeManager : CustomNodeManager2
             NodeId = nodeId ?? new NodeId(name, NamespaceIndex),
             BrowseName = new QualifiedName(name, NamespaceIndex)
         };
-        state.DisplayName = state.BrowseName.Name;
+        state.DisplayName = new LocalizedText(state.BrowseName.Name);
         state.TypeDefinitionId = ObjectTypeIds.BaseObjectType;
 
         AddPredefinedNode(SystemContext, state);
@@ -126,7 +129,7 @@ public class TestNodeManager : CustomNodeManager2
             NodeId = nodeId ?? new NodeId(name, NamespaceIndex),
             BrowseName = new QualifiedName(name, NamespaceIndex)
         };
-        state.DisplayName = state.BrowseName.Name;
+        state.DisplayName = new LocalizedText(state.BrowseName.Name);
         state.TypeDefinitionId = typeDefinitionId ?? VariableTypeIds.BaseDataVariableType;
         state.DataType = dataType;
         state.ValueRank = ValueRanks.Scalar;

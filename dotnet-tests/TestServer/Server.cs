@@ -9,21 +9,29 @@ public class TestServer : ReverseConnectServer
 {
     TestNodeManager custom = null!;
 
-    public TestNodeManager NodeManager => custom;
-
-    protected override void OnServerStarting(ApplicationConfiguration configuration)
+    public TestServer(ITelemetryContext telemetry) : base(telemetry)
     {
-        ArgumentNullException.ThrowIfNull(configuration);
-
-        if (Environment.GetEnvironmentVariable("OPCUA_NET_TEST_SERVER_TRACE") == "true")
-        {
-            Utils.SetTraceMask(Utils.TraceMasks.All);
-            Utils.SetLogLevel(LogLevel.Trace);
-            Utils.SetLogger(new CommsLogger());
-        }
-
-        base.OnServerStarting(configuration);
+        // Node managers are created by factories during startup. Constructing one and
+        // passing it to MasterNodeManager compiles, but startup rejects it.
+#pragma warning disable CS0618, UA0031
+        AddNodeManager(new TestNodeManagerFactory(this));
+#pragma warning restore CS0618, UA0031
     }
+
+#pragma warning disable CS0618, UA0031
+    private sealed class TestNodeManagerFactory(TestServer owner) : INodeManagerFactory
+    {
+        public ArrayOf<string> NamespacesUris => [TestNodeManager.NamespaceUri];
+
+        public INodeManager Create(IServerInternal server, ApplicationConfiguration configuration)
+        {
+            owner.custom = new TestNodeManager(server);
+            return owner.custom;
+        }
+    }
+#pragma warning restore CS0618, UA0031
+
+    public TestNodeManager NodeManager => custom;
 
     protected override void OnServerStarted(IServerInternal server)
     {
@@ -32,28 +40,31 @@ public class TestServer : ReverseConnectServer
         base.OnServerStarted(server);
 
         // request notifications when the user identity is changed. all valid users are accepted by default.
+        // This event is obsolete, but still raised for tokens that no registered
+        // IUserTokenAuthenticator handles, and a server started with
+        // ApplicationInstance.StartAsync registers none.
+        // Untrusted client certificates are accepted by AutoAcceptUntrustedCertificates in
+        // the configuration file.
+#pragma warning disable CS0618
         server.SessionManager.ImpersonateUser += new ImpersonateEventHandler(ImpersonateUser);
-        // Auto accept untrusted, for testing
-        CertificateValidator.AutoAcceptUntrustedCertificates = true;
+#pragma warning restore CS0618
     }
 
-    protected override MasterNodeManager CreateMasterNodeManager(IServerInternal server, ApplicationConfiguration configuration)
+    private void ImpersonateUser(ISession _, ImpersonateEventArgs args)
     {
-        custom = new TestNodeManager(server);
-        return new MasterNodeManager(server, configuration, custom.NamespaceUris.First(), custom);
-    }
-
-    private void ImpersonateUser(Session _, ImpersonateEventArgs args)
-    {
-        if (args.NewIdentity is UserNameIdentityToken userNameToken)
+        // The token's Password is still encrypted, the handler holds the decrypted one.
+        var handler = args.UserIdentityTokenHandler;
+        if (handler is UserNameIdentityTokenHandler userName)
         {
-            if (userNameToken.UserName != "test" || userNameToken.DecryptedPassword != "pass")
+            if (userName.UserName != "test"
+                || userName.DecryptedPassword is not { } password
+                || !password.AsSpan().SequenceEqual("pass"u8))
             {
                 throw ServiceResultException.Create(StatusCodes.BadIdentityTokenRejected,
                     "Incorrect username or password");
             }
         }
-        else if (args.NewIdentity is AnonymousIdentityToken)
+        else if (handler.Token is AnonymousIdentityToken)
         {
             if (args.EndpointDescription.SecurityPolicyUri != SecurityPolicies.None)
             {

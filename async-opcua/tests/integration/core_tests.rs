@@ -17,6 +17,7 @@ use opcua::{
         UARequest,
     },
     core::comms::tcp_codec::{Message, TcpCodec},
+    core::comms::tcp_types::MIN_CHUNK_SIZE,
     core::config::Config,
     crypto::{
         ApplicationCertificateKind, CertificateStore, CertificateUsage,
@@ -283,6 +284,94 @@ async fn connect_basic256sha256_with_username_password() {
         SecurityPolicy::Basic256Sha256,
         MessageSecurityMode::SignAndEncrypt,
         client_user_token(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn connect_rsa_dh_aes_gcm_with_username_password() {
+    conn_test(
+        SecurityPolicy::RsaDhAesGcm,
+        MessageSecurityMode::SignAndEncrypt,
+        client_user_token(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn connect_rsa_dh_aes_gcm_sign() {
+    conn_test(
+        SecurityPolicy::RsaDhAesGcm,
+        MessageSecurityMode::Sign,
+        IdentityToken::Anonymous,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn connect_rsa_dh_aes_gcm_sign_and_encrypt() {
+    conn_test(
+        SecurityPolicy::RsaDhAesGcm,
+        MessageSecurityMode::SignAndEncrypt,
+        IdentityToken::Anonymous,
+    )
+    .await;
+}
+
+/// Send a request and get a response that both span many chunks. Each chunk's signature
+/// and encryption are separate, and with AEAD policies each chunk's IV depends on the
+/// sequence number of the previous chunk sent in the same direction.
+async fn multi_chunk_test(policy: SecurityPolicy, mode: MessageSecurityMode) {
+    let test_id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let server = test_server()
+        .send_buffer_size(MIN_CHUNK_SIZE)
+        .receive_buffer_size(MIN_CHUNK_SIZE);
+    let mut tester = Tester::new_custom_client(server, default_client(test_id, true)).await;
+    let (session, event_loop) = tester
+        .connect(policy, mode, IdentityToken::Anonymous)
+        .await
+        .unwrap();
+    let _running = event_loop.spawn();
+    assert!(session.wait_for_connection().await);
+
+    // About 15 bytes a node in the request, and over 100 bytes of server status in each
+    // value of the response: a few chunks one way, and dozens back.
+    let nodes = vec![
+        ReadValueId::from(<VariableId as Into<NodeId>>::into(
+            VariableId::Server_ServerStatus
+        ));
+        2_000
+    ];
+    for _ in 0..3 {
+        let values = session
+            .read(&nodes, TimestampsToReturn::Both, 0.0)
+            .await
+            .unwrap();
+        assert_eq!(values.len(), nodes.len());
+        assert!(values.iter().all(|v| v.value.is_some()));
+    }
+    let _ = session.disconnect().await;
+}
+
+#[tokio::test]
+async fn multi_chunk_basic256sha256_sign_and_encrypt() {
+    multi_chunk_test(
+        SecurityPolicy::Basic256Sha256,
+        MessageSecurityMode::SignAndEncrypt,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn multi_chunk_rsa_dh_aes_gcm_sign() {
+    multi_chunk_test(SecurityPolicy::RsaDhAesGcm, MessageSecurityMode::Sign).await;
+}
+
+#[tokio::test]
+async fn multi_chunk_rsa_dh_aes_gcm_sign_and_encrypt() {
+    multi_chunk_test(
+        SecurityPolicy::RsaDhAesGcm,
+        MessageSecurityMode::SignAndEncrypt,
     )
     .await;
 }
@@ -680,7 +769,7 @@ async fn discovery_test() {
         .get_endpoints(tester.endpoint(), &[], &[])
         .await
         .unwrap();
-    assert_eq!(endpoints.len(), 11);
+    assert_eq!(endpoints.len(), 13);
 
     // Get with wrong profile URIs
     let endpoints = tester
@@ -700,7 +789,7 @@ async fn discovery_test() {
         )
         .await
         .unwrap();
-    assert_eq!(endpoints.len(), 11);
+    assert_eq!(endpoints.len(), 13);
 }
 
 #[tokio::test]

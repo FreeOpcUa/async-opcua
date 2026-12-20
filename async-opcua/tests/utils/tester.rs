@@ -200,6 +200,24 @@ pub fn default_server() -> ServerBuilder {
                 MessageSecurityMode::SignAndEncrypt,
                 &user_token_ids as &[&str],
             ),
+        )
+        .add_endpoint(
+            "endpoint_rsa_dh_aes_gcm_sign",
+            (
+                endpoint_path,
+                SecurityPolicy::RsaDhAesGcm,
+                MessageSecurityMode::Sign,
+                &user_token_ids as &[&str],
+            ),
+        )
+        .add_endpoint(
+            "endpoint_rsa_dh_aes_gcm_sign_encrypt",
+            (
+                endpoint_path,
+                SecurityPolicy::RsaDhAesGcm,
+                MessageSecurityMode::SignAndEncrypt,
+                &user_token_ids as &[&str],
+            ),
         );
 
     let limits = builder.limits_mut();

@@ -22,6 +22,18 @@ use crate::utils::{default_client, read_value_id, test_server, Tester, TEST_COUN
 /// often the client renewed.
 #[tokio::test]
 async fn requests_keep_working_across_several_token_renewals() {
+    renew_under_load(SecurityPolicy::Basic256Sha256).await;
+}
+
+/// With RSA-DH every renewal is a new Diffie-Hellman exchange, and the token ID is part of each
+/// chunk's AES-GCM IV, so chunks still in flight on the previous token must be opened with that
+/// token's keys and IV.
+#[tokio::test]
+async fn rsa_dh_requests_keep_working_across_several_token_renewals() {
+    renew_under_load(SecurityPolicy::RsaDhAesGcm).await;
+}
+
+async fn renew_under_load(policy: SecurityPolicy) {
     let lifetime_ms = 1_000;
     let test_id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
     let server = test_server().max_secure_channel_token_lifetime_ms(lifetime_ms);
@@ -29,7 +41,7 @@ async fn requests_keep_working_across_several_token_renewals() {
     let mut tester = Tester::new_custom_client(server, client).await;
     let (session, event_loop) = tester
         .connect(
-            SecurityPolicy::Basic256Sha256,
+            policy,
             MessageSecurityMode::SignAndEncrypt,
             IdentityToken::Anonymous,
         )
@@ -81,6 +93,17 @@ async fn requests_keep_working_across_several_token_renewals() {
 /// rejected the next message and closed the channel.
 #[tokio::test]
 async fn dropping_a_request_during_token_renewal_keeps_the_channel() {
+    drop_request_during_renewal(SecurityPolicy::Basic256Sha256).await;
+}
+
+/// As above, but the renewal is a Diffie-Hellman exchange: keys derived from the wrong
+/// client public key fail authentication rather than producing garbage.
+#[tokio::test]
+async fn rsa_dh_dropping_a_request_during_token_renewal_keeps_the_channel() {
+    drop_request_during_renewal(SecurityPolicy::RsaDhAesGcm).await;
+}
+
+async fn drop_request_during_renewal(policy: SecurityPolicy) {
     let lifetime_ms = 1_000;
     let test_id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
     let server = test_server().max_secure_channel_token_lifetime_ms(lifetime_ms);
@@ -88,7 +111,7 @@ async fn dropping_a_request_during_token_renewal_keeps_the_channel() {
     let mut tester = Tester::new_custom_client(server, client).await;
     let (session, event_loop) = tester
         .connect(
-            SecurityPolicy::Basic256Sha256,
+            policy,
             MessageSecurityMode::SignAndEncrypt,
             IdentityToken::Anonymous,
         )

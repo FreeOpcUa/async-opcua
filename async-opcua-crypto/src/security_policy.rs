@@ -9,16 +9,14 @@ use std::str::FromStr;
 
 use tracing::error;
 
-use opcua_types::{constants, ByteString, Error};
+use opcua_types::{constants, Error};
 
 use crate::{
     policy::{PaddingInfo, SecureChannelRole, SecurityPolicyImpl},
     DecryptionState, EncryptionState, PrivateKey, PublicKey,
 };
 
-use super::random;
-
-use crate::policy::{rsa::*, NonePolicy, SymmetricKeys};
+use crate::policy::{rsa::*, rsadh::*, NonePolicy, SymmetricKeys};
 
 macro_rules! call_with_policy {
     (_inner $r:expr, $($p:ident: $ty:ty,)+ |$x:ident| $t:tt) => {
@@ -42,6 +40,7 @@ macro_rules! call_with_policy {
             Aes256Sha256RsaPss: RsaPolicy<Aes256Sha256RsaPss>,
             Basic128Rsa15: RsaPolicy<Basic128Rsa15>,
             Basic256: RsaPolicy<Basic256>,
+            RsaDhAesGcm: RsaDhPolicy<RsaDhAesGcm>,
             |$x| $t
         )
     };
@@ -65,6 +64,8 @@ pub enum SecurityPolicy {
     Basic128Rsa15,
     /// Basic256.
     Basic256,
+    /// RSA-DH AesGcm
+    RsaDhAesGcm,
 }
 
 impl fmt::Display for SecurityPolicy {
@@ -93,6 +94,9 @@ impl FromStr for SecurityPolicy {
             }
             Aes256Sha256RsaPss::SECURITY_POLICY | Aes256Sha256RsaPss::SECURITY_POLICY_URI => {
                 SecurityPolicy::Aes256Sha256RsaPss
+            }
+            RsaDhAesGcm::SECURITY_POLICY | RsaDhAesGcm::SECURITY_POLICY_URI => {
+                SecurityPolicy::RsaDhAesGcm
             }
             _ => {
                 error!("Specified security policy \"{}\" is not recognized", s);
@@ -126,6 +130,7 @@ impl SecurityPolicy {
                 | SecurityPolicy::Basic256Sha256
                 | SecurityPolicy::Aes128Sha256RsaOaep
                 | SecurityPolicy::Aes256Sha256RsaPss
+                | SecurityPolicy::RsaDhAesGcm
         )
     }
 
@@ -175,14 +180,6 @@ impl SecurityPolicy {
         call_with_policy!(self, |T| { T::is_valid_key_length(keylength) })
     }
 
-    /// Creates a random nonce in a bytestring with a length appropriate for the policy
-    pub fn random_nonce(&self) -> ByteString {
-        match self {
-            SecurityPolicy::None => ByteString::null(),
-            _ => random::byte_string(self.secure_channel_nonce_length()),
-        }
-    }
-
     /// Length of the secure channel nonce for this security policy.
     pub fn secure_channel_nonce_length(&self) -> usize {
         if matches!(self, SecurityPolicy::Unknown) {
@@ -203,6 +200,7 @@ impl SecurityPolicy {
             Basic256Sha256::SECURITY_POLICY_URI => SecurityPolicy::Basic256Sha256,
             Aes128Sha256RsaOaep::SECURITY_POLICY_URI => SecurityPolicy::Aes128Sha256RsaOaep,
             Aes256Sha256RsaPss::SECURITY_POLICY_URI => SecurityPolicy::Aes256Sha256RsaPss,
+            RsaDhAesGcm::SECURITY_POLICY_URI => SecurityPolicy::RsaDhAesGcm,
             _ => {
                 error!(
                     "Specified security policy uri \"{}\" is not recognized",

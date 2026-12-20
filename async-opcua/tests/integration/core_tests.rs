@@ -19,16 +19,16 @@ use opcua::{
     core::comms::tcp_codec::{Message, TcpCodec},
     core::config::Config,
     crypto::{
-        CertificateStore, CertificateUsage, CertificateValidationContext, CertificateValidator,
-        SecurityPolicy, Thumbprint, X509,
+        ApplicationCertificateKind, CertificateStore, CertificateUsage,
+        CertificateValidationContext, CertificateValidator, SecurityPolicy, Thumbprint, X509,
     },
     types::{
-        ApplicationType, DecodingOptions, MessageSecurityMode, NodeId, ReadValueId, StatusCode,
-        TimestampsToReturn, VariableId, Variant,
+        ApplicationDescription, ApplicationType, DecodingOptions, MessageSecurityMode, NodeId,
+        ReadValueId, StatusCode, TimestampsToReturn, VariableId, Variant,
     },
 };
 use opcua_client::{
-    services::{CreateSession, Read},
+    services::{ActivateSession, CreateSession, Read},
     transport::{AsyncSecureChannel, TcpConnector, TransportPollResult},
     IssuedTokenWrapper, SessionEventLoop,
 };
@@ -51,7 +51,7 @@ use tokio_util::codec::Decoder;
 
 use crate::utils::{
     client_user_token, client_x509_token, copy_shared_certs, default_client, default_server,
-    test_server, Tester, CLIENT_USERPASS_ID, TEST_COUNTER,
+    test_server, Tester, CLIENT_APPLICATION_URI, CLIENT_USERPASS_ID, TEST_COUNTER,
 };
 
 #[tokio::test]
@@ -895,6 +895,14 @@ async fn bare_channel(tester: &Tester) -> (AsyncSecureChannel, EndpointDescripti
         MessageSecurityMode::None,
     )
         .into();
+    connect_bare_channel(tester, endpoint).await
+}
+
+/// Open a channel to `endpoint`, with no session.
+async fn connect_bare_channel(
+    tester: &Tester,
+    endpoint: EndpointDescription,
+) -> (AsyncSecureChannel, EndpointDescription) {
     let channel = tester
         .client
         .session_builder()
@@ -1490,4 +1498,67 @@ async fn client_matching_endpoint_uses_the_given_token() {
         res.is_err(),
         "matched an endpoint that takes no anonymous tokens"
     );
+}
+
+/// The session nonce is independent of the secure channel nonce. Basic128Rsa15 has a 16 byte
+/// channel nonce, but session nonces must be at least 32 bytes (Part 4, 5.7.2.2), and
+/// Diffie-Hellman policies have channel nonces of several hundred bytes.
+#[tokio::test]
+async fn session_nonce_length_is_independent_of_the_channel_nonce() {
+    let tester = Tester::new_default_server(true).await;
+    let endpoint = tester
+        .client
+        .get_server_endpoints_from_url(tester.endpoint())
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| {
+            e.security_mode == MessageSecurityMode::SignAndEncrypt
+                && e.security_policy_uri.as_ref() == SecurityPolicy::Basic128Rsa15.to_uri()
+        })
+        .expect("test server has a Basic128Rsa15 endpoint");
+    let (channel, endpoint) = connect_bare_channel(&tester, endpoint).await;
+    assert_eq!(
+        SecurityPolicy::Basic128Rsa15.secure_channel_nonce_length(),
+        16
+    );
+
+    let created = CreateSession::new_manual(
+        tester.client.certificate_store(),
+        &endpoint,
+        0,
+        Duration::from_secs(5),
+        NodeId::null(),
+        channel.request_handle(),
+    )
+    .endpoint_url(tester.endpoint())
+    .session_name("nonce")
+    .client_cert_from_store(tester.client.certificate_store())
+    .client_description(ApplicationDescription {
+        application_uri: CLIENT_APPLICATION_URI.into(),
+        ..Default::default()
+    })
+    .session_timeout(60_000.0)
+    .send(&channel)
+    .await
+    .unwrap();
+    assert_eq!(created.server_nonce.len(), 32);
+
+    let private_key = tester
+        .client
+        .certificate_store()
+        .read_own_pkey(ApplicationCertificateKind::RSA)
+        .unwrap();
+    let activated = ActivateSession::new_manual(
+        endpoint,
+        0,
+        Duration::from_secs(5),
+        created.authentication_token,
+        channel.request_handle(),
+    )
+    .private_key(private_key)
+    .send(&channel)
+    .await
+    .unwrap();
+    assert_eq!(activated.server_nonce.len(), 32);
 }

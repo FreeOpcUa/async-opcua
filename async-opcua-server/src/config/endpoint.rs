@@ -272,6 +272,32 @@ impl ServerEndpoint {
         )
     }
 
+    /// Create a new server endpoint with RSA-DH AES-GCM signing.
+    pub fn new_rsa_dh_aes_gcm_sign<T>(path: T, user_token_ids: &[String]) -> Self
+    where
+        T: Into<String>,
+    {
+        Self::new(
+            path,
+            SecurityPolicy::RsaDhAesGcm,
+            MessageSecurityMode::Sign,
+            user_token_ids,
+        )
+    }
+
+    /// Create a new server endpoint with RSA-DH AES-GCM encryption.
+    pub fn new_rsa_dh_aes_gcm_sign_encrypt<T>(path: T, user_token_ids: &[String]) -> Self
+    where
+        T: Into<String>,
+    {
+        Self::new(
+            path,
+            SecurityPolicy::RsaDhAesGcm,
+            MessageSecurityMode::SignAndEncrypt,
+            user_token_ids,
+        )
+    }
+
     /// Validate the endpoint and return a list of validation errors.
     pub fn validate(
         &self,

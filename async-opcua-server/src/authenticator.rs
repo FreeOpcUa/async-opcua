@@ -359,7 +359,9 @@ pub fn user_pass_security_policy_id(endpoint: &ServerEndpoint) -> UAString {
         SecurityPolicy::Basic256
         | SecurityPolicy::Basic256Sha256
         | SecurityPolicy::Aes128Sha256RsaOaep => POLICY_ID_USER_PASS_RSA_OAEP,
-        SecurityPolicy::Aes256Sha256RsaPss => POLICY_ID_USER_PASS_RSA_OAEP_SHA256,
+        SecurityPolicy::Aes256Sha256RsaPss | SecurityPolicy::RsaDhAesGcm => {
+            POLICY_ID_USER_PASS_RSA_OAEP_SHA256
+        }
         _ => {
             panic!("Invalid security policy for username and password")
         }
@@ -375,7 +377,9 @@ pub fn issued_token_security_policy(endpoint: &ServerEndpoint) -> UAString {
         SecurityPolicy::Basic256
         | SecurityPolicy::Basic256Sha256
         | SecurityPolicy::Aes128Sha256RsaOaep => POLICY_ID_ISSUED_TOKEN_RSA_OAEP,
-        SecurityPolicy::Aes256Sha256RsaPss => POLICY_ID_ISSUED_TOKEN_RSA_OAEP_SHA256,
+        SecurityPolicy::Aes256Sha256RsaPss | SecurityPolicy::RsaDhAesGcm => {
+            POLICY_ID_ISSUED_TOKEN_RSA_OAEP_SHA256
+        }
         _ => {
             panic!("Invalid security policy for username and password")
         }

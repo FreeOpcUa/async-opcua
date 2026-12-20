@@ -356,18 +356,6 @@ impl SecurityPolicy {
         call_with_policy!(self, |T| { T::symmetric_sign(keys, state) })
     }
 
-    /// Verify the signature of a data block using the supplied symmetric key.
-    pub fn symmetric_verify_signature(
-        &self,
-        keys: &AesDerivedKeys,
-        data: &[u8],
-        signature: &[u8],
-    ) -> Result<(), Error> {
-        call_with_policy!(self, |T| {
-            T::symmetric_verify_signature(keys, data, signature)
-        })
-    }
-
     /// Encrypt the supplied data using the supplied key storing the result in the destination.
     pub fn symmetric_sign_and_encrypt(
         &self,

@@ -167,6 +167,19 @@ impl RsaAsymmetricEncryptionAlgorithm for OaepSha256 {
     }
 }
 
+impl<T: RsaSecurityPolicy> RsaPolicy<T> {
+    fn verify_hmac(keys: &AesDerivedKeys, data: &[u8], signature: &[u8]) -> Result<(), Error> {
+        if T::SymmetricSignature::verify_signature(&keys.signing_key, data, signature) {
+            Ok(())
+        } else {
+            Err(Error::new(
+                StatusCode::BadSecurityChecksFailed,
+                "Signature mismatch",
+            ))
+        }
+    }
+}
+
 impl<T: RsaSecurityPolicy + 'static> SecurityPolicyImpl for RsaPolicy<T> {
     type TPrivateKey = PrivateKey;
     type TPublicKey = PublicKey;
@@ -310,7 +323,7 @@ impl<T: RsaSecurityPolicy + 'static> SecurityPolicyImpl for RsaPolicy<T> {
         state.set_decrypted_length(decrypted_size)?;
 
         let (data, signature) = state.buffers_for_verification()?;
-        Self::symmetric_verify_signature(keys, data, signature)?;
+        Self::verify_hmac(keys, data, signature)?;
 
         match Self::symmetric_padding_info() {
             Some(padding) => state.remove_padding_after_verification(&padding),
@@ -339,19 +352,14 @@ impl<T: RsaSecurityPolicy + 'static> SecurityPolicyImpl for RsaPolicy<T> {
         T::SymmetricSignature::sign(&keys.signing_key, src, dst)
     }
 
-    fn symmetric_verify_signature(
+    fn symmetric_verify(
         keys: &AesDerivedKeys,
-        data: &[u8],
-        signature: &[u8],
+        state: &mut DecryptionState<'_>,
     ) -> Result<(), Error> {
-        if T::SymmetricSignature::verify_signature(&keys.signing_key, data, signature) {
-            Ok(())
-        } else {
-            Err(Error::new(
-                StatusCode::BadSecurityChecksFailed,
-                format!("Signature invalid: {signature:?}"),
-            ))
-        }
+        state.copy_unencrypted();
+        let (data, signature) = state.buffers_for_verification()?;
+        Self::verify_hmac(keys, data, signature)?;
+        state.set_verified_without_padding()
     }
 
     fn is_valid_key_length(length: usize) -> bool {
@@ -514,8 +522,14 @@ impl RsaSecurityPolicy for Basic256 {
 #[cfg(test)]
 mod tests {
     use crate::{
-        random, AesDerivedKeys, AesKey, DecryptionState, EncryptionState, SecurityPolicy,
-        MESSAGE_SIZE_OFFSET,
+        random, AesDerivedKeys, AesKey, ChunkContext, DecryptionState, EncryptionState,
+        SecurityPolicy, MESSAGE_SIZE_OFFSET,
+    };
+
+    /// CBC policies don't use the chunk context.
+    const CONTEXT: ChunkContext = ChunkContext {
+        token_id: 1,
+        last_sequence_number: 1,
     };
 
     #[test]
@@ -552,6 +566,7 @@ mod tests {
             HEADER_SIZE,
             signature_size,
             policy.symmetric_padding_info(),
+            CONTEXT,
         )
         .unwrap();
         // Symmetric encryption doesn't change the size, so the header is final.
@@ -569,7 +584,8 @@ mod tests {
         );
 
         // Decrypting gives back the chunk, without padding and signature.
-        let mut state = DecryptionState::new(&received, HEADER_SIZE, signature_size).unwrap();
+        let mut state =
+            DecryptionState::new(&received, HEADER_SIZE, signature_size, CONTEXT).unwrap();
         policy
             .symmetric_decrypt_and_verify(&keys, &mut state)
             .unwrap();
@@ -584,7 +600,8 @@ mod tests {
         for i in [0, MESSAGE_SIZE_OFFSET, HEADER_SIZE, received.len() - 1] {
             let mut tampered = received.clone();
             tampered[i] ^= 1;
-            let mut state = DecryptionState::new(&tampered, HEADER_SIZE, signature_size).unwrap();
+            let mut state =
+                DecryptionState::new(&tampered, HEADER_SIZE, signature_size, CONTEXT).unwrap();
             assert!(policy
                 .symmetric_decrypt_and_verify(&keys, &mut state)
                 .is_err());

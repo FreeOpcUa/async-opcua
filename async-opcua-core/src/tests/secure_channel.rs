@@ -33,14 +33,14 @@ fn test_symmetric_encrypt_decrypt(
 
         let mut encrypted_data = vec![0u8; chunk.data.len() + 4096];
         let encrypted_size = secure_channel1
-            .apply_security(chunk, &mut encrypted_data[..])
+            .apply_security(chunk, 0, &mut encrypted_data[..])
             .unwrap();
         trace!("Result of applying security = {}", encrypted_size);
 
         // Decrypted message should identical to original with same length and
         // no signature or padding
         let chunk2 = secure_channel2
-            .verify_and_remove_security(encrypted_data[..encrypted_size].to_vec().into())
+            .verify_and_remove_security(encrypted_data[..encrypted_size].to_vec().into(), 0)
             .unwrap();
 
         assert_eq!(&chunk.data, &chunk2.data);
@@ -96,7 +96,7 @@ fn test_asymmetric_encrypt_decrypt(
 
         let mut encrypted_data = vec![0u8; chunk.data.len() + 4096];
         let encrypted_size = secure_channel
-            .apply_security(chunk, &mut encrypted_data[..])
+            .apply_security(chunk, 0, &mut encrypted_data[..])
             .unwrap();
         trace!("Result of applying security = {}", encrypted_size);
 
@@ -109,7 +109,7 @@ fn test_asymmetric_encrypt_decrypt(
 
         // Compare up to original length
         let chunk2 = secure_channel
-            .verify_and_remove_security(encrypted_data[..encrypted_size].to_vec().into())
+            .verify_and_remove_security(encrypted_data[..encrypted_size].to_vec().into(), 0)
             .unwrap();
         assert_eq!(chunk.data.len(), chunk2.data.len());
         assert_eq!(&chunk.data, &chunk2.data);

@@ -1,6 +1,6 @@
 use std::io::{Cursor, Write};
 
-use opcua_crypto::{EncryptionState, SecureChannelRole, MESSAGE_SIZE_OFFSET};
+use opcua_crypto::{ChunkContext, EncryptionState, SecureChannelRole, MESSAGE_SIZE_OFFSET};
 use opcua_types::{
     BinaryDecodable, ByteString, DataValue, DateTime, DecodingOptions, DiagnosticBits,
     ExtensionObject, MessageSecurityMode, NodeId, OpenSecureChannelRequest, ReadResponse,
@@ -515,7 +515,8 @@ fn security_policy_symmetric_encrypt_decrypt() {
     let src = vec![0u8; 80];
     let mut dst = vec![0u8; 200];
 
-    let mut state = EncryptionState::new(&src, &mut dst, 20, 20, None).unwrap();
+    let mut state =
+        EncryptionState::new(&src, &mut dst, 20, 20, None, ChunkContext::new(0, 0)).unwrap();
 
     let encrypted_len = secure_channel1
         .symmetric_sign_and_encrypt(&mut state)
@@ -523,7 +524,7 @@ fn security_policy_symmetric_encrypt_decrypt() {
     assert_eq!(encrypted_len, 100);
 
     let decrypted = secure_channel2
-        .symmetric_decrypt_and_verify(&dst[..encrypted_len], 20, 0)
+        .symmetric_decrypt_and_verify(&dst[..encrypted_len], 20, ChunkContext::new(0, 0))
         .unwrap();
     // The chunk was not padded, so the zero at its end reads as one byte of padding.
     assert_eq!(decrypted.len(), 79);
@@ -606,7 +607,7 @@ fn asymmetric_decrypt_and_verify_sample_chunk() {
     secure_channel.set_private_key(Some(our_key));
 
     let _ = secure_channel
-        .verify_and_remove_security(message_data.into())
+        .verify_and_remove_security(message_data.into(), 0)
         .unwrap();
 }
 
@@ -634,7 +635,7 @@ fn malformed_open_secure_channel_is_rejected() {
         let size = chunk.len() as u32;
         chunk[MESSAGE_SIZE_OFFSET..MESSAGE_SIZE_OFFSET + 4].copy_from_slice(&size.to_le_bytes());
         assert!(secure_channel
-            .verify_and_remove_security(chunk.into())
+            .verify_and_remove_security(chunk.into(), 0)
             .is_err());
     }
 }

@@ -28,6 +28,7 @@ digest = { workspace = true }
 async-opcua-types = { path = "../async-opcua-types", version = "0.20.1" }
 
 aes = { workspace = true }
+aes-gcm = { workspace = true }
 cbc = { workspace = true }
 const-oid = { workspace = true }
 crypto-common = { workspace = true }
@@ -38,6 +39,7 @@ sha1 = { workspace = true }
 sha2 = { workspace = true }
 x509-cert = { workspace = true }
 spki = { workspace = true }
+hkdf = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

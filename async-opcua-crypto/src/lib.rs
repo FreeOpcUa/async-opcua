@@ -23,7 +23,7 @@ pub use certificate_validator::{
 };
 pub use policy::{AesDerivedKeys, PaddingInfo, SecureChannelRole};
 pub use security_policy::SecurityPolicy;
-pub use state::{DecryptionState, EncryptionState, MESSAGE_SIZE_OFFSET};
+pub use state::{ChunkContext, DecryptionState, EncryptionState, MESSAGE_SIZE_OFFSET};
 pub use symmetric::key_exchange::{KeyExchange, SymmetricKeyPair};
 pub use thumbprint::Thumbprint;
 pub use user_identity::{
@@ -58,12 +58,13 @@ pub const SHA384_SIZE: usize = 48;
 /// These are algorithms that are used by various policies or external to this file
 pub(crate) mod algorithms {
     /// Symmetric encryption algorithm AES128-CBC
-    #[allow(unused)]
     pub(crate) const ENC_AES128_CBC: &str = "http://www.w3.org/2001/04/xmlenc#aes128-cbc";
 
     /// Symmetric encryption algorithm AES256-CBC
-    #[allow(unused)]
     pub(crate) const ENC_AES256_CBC: &str = "http://www.w3.org/2001/04/xmlenc#aes256-cbc";
+
+    /// Authenticated symmetric encryption algorithm AES128-GCM
+    pub(crate) const ENC_AES128_GCM: &str = "http://www.w3.org/2009/xmlenc11#aes128-gcm";
 
     /// Asymmetric encryption algorithm RSA15
     pub(crate) const ENC_RSA_15: &str = "http://www.w3.org/2001/04/xmlenc#rsa-1_5";

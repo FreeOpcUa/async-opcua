@@ -40,8 +40,11 @@ pub(crate) struct TcpTransport {
     pending_chunks: Vec<MessageChunk>,
     /// Client protocol version set during HELLO
     pub(crate) client_protocol_version: u32,
-    /// Last decoded sequence number
+    /// Sequence number of the next chunk to be received.
     sequence_numbers: SequenceNumberHandle,
+    /// Sequence number of the last chunk received, or 0 if there is none.
+    /// Authenticated encryption builds each chunk's initialization vector from this.
+    last_received_sequence_number: u32,
 }
 
 enum TransportState {
@@ -258,6 +261,7 @@ impl TcpTransport {
             state: TransportState::Running,
             pending_chunks: Vec::new(),
             sequence_numbers: SequenceNumberHandle::new(true),
+            last_received_sequence_number: 0,
             client_protocol_version: 0,
             send_buffer,
         }
@@ -389,7 +393,22 @@ impl TcpTransport {
                     self.pending_chunks.clear();
                     Ok(None)
                 } else {
-                    let chunk = channel.verify_and_remove_security_server(chunk.data)?;
+                    let chunk = channel.verify_and_remove_security_server(
+                        chunk.data,
+                        self.last_received_sequence_number,
+                    )?;
+
+                    // We can't know whether to use legacy sequence numbers until we receive
+                    // the OpenSecureChannel request. It's safe to change this here,
+                    // since we reject renewals that change the policy, meaning this
+                    // is a no-op for renewals. We also cannot do this later,
+                    // as we need to do so before we start checking the
+                    // message sequence numbers.
+                    if header.message_type.is_open_secure_channel() {
+                        let legacy = channel.security_policy().legacy_sequence_numbers();
+                        self.sequence_numbers.set_is_legacy(legacy);
+                        self.send_buffer.set_sequence_number_legacy(legacy);
+                    }
 
                     if self.send_buffer.max_chunk_count > 0
                         && self.pending_chunks.len() == self.send_buffer.max_chunk_count
@@ -402,6 +421,7 @@ impl TcpTransport {
                     let chunk_info = chunk.chunk_info(channel)?;
                     self.sequence_numbers
                         .validate_and_increment(chunk_info.sequence_header.sequence_number)?;
+                    self.last_received_sequence_number = chunk_info.sequence_header.sequence_number;
                     self.pending_chunks.push(chunk);
 
                     if header.is_final == MessageIsFinalType::Intermediate {

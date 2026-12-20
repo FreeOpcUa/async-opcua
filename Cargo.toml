@@ -52,8 +52,10 @@ url = "^2"
 uuid = { version = "^1", features = ["v4"] }
 
 aes = "^0.9.1"
+aes-gcm = "^0.11.1"
 cbc = "^0.2.1"
 const-oid = { version = "^0.10", features = ["db"] }
+hkdf = "^0.13"
 hmac = "^0.13.0"
 rand = "^0.10.1"
 rsa = { version = "^0.10.0", features = ["pkcs1v15", "encoding"] }

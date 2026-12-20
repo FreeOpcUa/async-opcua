@@ -10,8 +10,8 @@ use chrono::Duration;
 use tracing::{error, trace};
 
 use opcua_crypto::{
-    AesDerivedKeys, CertificateStore, DecryptionState, EncryptionState, KeyExchange, KeySize,
-    PaddingInfo, PrivateKey, PublicKey, SecureChannelRole, SecurityPolicy, X509,
+    AesDerivedKeys, CertificateStore, ChunkContext, DecryptionState, EncryptionState, KeyExchange,
+    KeySize, PaddingInfo, PrivateKey, PublicKey, SecureChannelRole, SecurityPolicy, X509,
 };
 use opcua_types::{
     status_code::StatusCode, ByteString, ChannelSecurityToken, ContextOwned, DateTime,
@@ -543,10 +543,15 @@ impl SecureChannel {
         crate::debug::log_buffer(message, data);
     }
 
-    /// Applies security to a message chunk and yields a encrypted/signed block to be streamed
+    /// Applies security to a message chunk and yields a encrypted/signed block to be streamed.
+    ///
+    /// `last_sequence_number` is the sequence number of the last chunk sent on this secure
+    /// channel, or 0 if there is none. Authenticated encryption uses it to build a unique
+    /// initialization vector for each chunk.
     pub fn apply_security(
         &self,
         message_chunk: &MessageChunk,
+        last_sequence_number: u32,
         dst: &mut [u8],
     ) -> Result<usize, StatusCode> {
         let size = if self.security_policy != SecurityPolicy::None
@@ -590,17 +595,22 @@ impl SecureChannel {
                     header_size,
                     own_private_key.size(),
                     padding,
+                    Self::ASYMMETRIC_CONTEXT,
                 )?;
                 Self::log_crypto_data("Chunk after padding", state.data());
                 self.asymmetric_sign_and_encrypt(&mut state, own_private_key, &remote_public_key)?
             } else {
                 // Symmetric encrypt and sign
+                let SecurityHeader::Symmetric(security_header) = &chunk_info.security_header else {
+                    return Err(StatusCode::BadInvalidState);
+                };
                 let mut state = EncryptionState::new(
                     &message_chunk.data,
                     dst,
                     header_size,
                     self.security_policy.symmetric_signature_size(),
                     padding,
+                    ChunkContext::new(security_header.token_id, last_sequence_number),
                 )?;
                 Self::log_crypto_data("Chunk after padding", state.data());
                 self.symmetric_sign_and_encrypt(&mut state)?
@@ -620,6 +630,13 @@ impl SecureChannel {
         };
         Ok(size)
     }
+
+    /// Asymmetric (OpenSecureChannel) chunks are never protected with authenticated
+    /// encryption, so the chunk context is unused.
+    const ASYMMETRIC_CONTEXT: ChunkContext = ChunkContext {
+        token_id: 0,
+        last_sequence_number: 0,
+    };
 
     fn decode_message_header(
         &self,
@@ -735,6 +752,7 @@ impl SecureChannel {
         src: bytes::Bytes,
         security_header: SecurityHeader,
         header_size: usize,
+        last_sequence_number: u32,
     ) -> Result<MessageChunk, Error> {
         let SecurityHeader::Symmetric(security_header) = security_header else {
             return Err(Error::new(
@@ -743,8 +761,11 @@ impl SecureChannel {
             ));
         };
 
-        let data =
-            self.symmetric_decrypt_and_verify(&src, header_size, security_header.token_id)?;
+        let data = self.symmetric_decrypt_and_verify(
+            &src,
+            header_size,
+            ChunkContext::new(security_header.token_id, last_sequence_number),
+        )?;
         Ok(MessageChunk { data: data.into() })
     }
 
@@ -756,8 +777,15 @@ impl SecureChannel {
             )
     }
 
-    /// Decrypts and verifies the body data if the mode / policy requires it
-    pub fn verify_and_remove_security(&self, src: bytes::Bytes) -> Result<MessageChunk, Error> {
+    /// Decrypts and verifies the body data if the mode / policy requires it.
+    ///
+    /// `last_sequence_number` is the sequence number of the last chunk received on this
+    /// secure channel, or 0 if there is none.
+    pub fn verify_and_remove_security(
+        &self,
+        src: bytes::Bytes,
+        last_sequence_number: u32,
+    ) -> Result<MessageChunk, Error> {
         // Get message & security header from data
         let (message_header, security_header, header_size) = self.decode_message_header(&src)?;
 
@@ -772,7 +800,7 @@ impl SecureChannel {
                 self.decrypt_open_secure_channel(src, security_header, header_size)?;
             Ok(decrypted_chunk)
         } else if self.is_secure_connection() {
-            self.decrypt_chunk(src, security_header, header_size)
+            self.decrypt_chunk(src, security_header, header_size, last_sequence_number)
         } else {
             Ok(MessageChunk { data: src })
         }
@@ -782,9 +810,13 @@ impl SecureChannel {
     ///
     /// This is called on the server, and will also set the security policy of the channel
     /// if the message is an OpenSecureChannel request.
+    ///
+    /// `last_sequence_number` is the sequence number of the last chunk received on this
+    /// secure channel, or 0 if there is none.
     pub fn verify_and_remove_security_server(
         &mut self,
         src: bytes::Bytes,
+        last_sequence_number: u32,
     ) -> Result<MessageChunk, Error> {
         // Get message & security header from data
         let (message_header, security_header, header_size) = self.decode_message_header(&src)?;
@@ -804,7 +836,7 @@ impl SecureChannel {
             self.security_policy = security_policy;
             Ok(decrypted_chunk)
         } else if self.is_secure_connection() {
-            self.decrypt_chunk(src, security_header, header_size)
+            self.decrypt_chunk(src, security_header, header_size, last_sequence_number)
         } else {
             Ok(MessageChunk { data: src })
         }
@@ -867,7 +899,12 @@ impl SecureChannel {
         }
 
         // The signature is made with the sender's private key, so it is the size of their key.
-        let mut state = DecryptionState::new(src, header_size, verification_key.size())?;
+        let mut state = DecryptionState::new(
+            src,
+            header_size,
+            verification_key.size(),
+            Self::ASYMMETRIC_CONTEXT,
+        )?;
         security_policy.asymmetric_decrypt_and_verify(private_key, verification_key, &mut state)?;
         state.finish()
     }
@@ -984,11 +1021,14 @@ impl SecureChannel {
     /// Verify the signature of a received chunk, and decrypt it if the security mode
     /// requires it. Returns the chunk without padding or signature, with the message size
     /// in its header set to match.
+    ///
+    /// `context` holds the token ID from the chunk's security header, and the sequence
+    /// number of the last chunk received on this secure channel.
     pub fn symmetric_decrypt_and_verify(
         &self,
         src: &[u8],
         header_size: usize,
-        token_id: u32,
+        context: ChunkContext,
     ) -> Result<Vec<u8>, Error> {
         let encrypted = match self.security_mode {
             MessageSecurityMode::None => return Ok(src.to_vec()),
@@ -1003,16 +1043,17 @@ impl SecureChannel {
         };
         self.expect_supported_security_policy();
 
-        let keys = self.get_remote_keys(token_id).ok_or_else(|| {
+        let keys = self.get_remote_keys(context.token_id).ok_or_else(|| {
             Error::new(
                 StatusCode::BadSecureChannelClosed,
-                format!("Missing keys for token {token_id}"),
+                format!("Missing keys for token {}", context.token_id),
             )
         })?;
         let mut state = DecryptionState::new(
             src,
             header_size,
             self.security_policy.symmetric_signature_size(),
+            context,
         )?;
         if encrypted {
             self.security_policy

@@ -43,8 +43,11 @@ pub struct TransportState {
     max_chunk_count: usize,
     /// Max size of an incoming assembled message
     max_message_size: usize,
-    /// Last decoded sequence number
+    /// Sequence number of the next chunk to be received.
     sequence_numbers: SequenceNumberHandle,
+    /// Sequence number of the last chunk received, or 0 if there is none.
+    /// Authenticated encryption builds each chunk's initialization vector from this.
+    last_received_sequence_number: u32,
     /// Max size of incoming chunks
     receive_buffer_size: usize,
 }
@@ -104,6 +107,7 @@ impl TransportState {
             outgoing_recv,
             message_states: HashMap::new(),
             sequence_numbers: SequenceNumberHandle::new(legacy_sequence_numbers),
+            last_received_sequence_number: 0,
             max_chunk_count,
             max_message_size,
             receive_buffer_size,
@@ -225,7 +229,8 @@ impl TransportState {
     fn process_chunk(&mut self, chunk: MessageChunk) -> Result<(), Error> {
         let (chunk, chunk_info, decoding_options) = {
             let secure_channel = trace_read_lock!(self.channel_state.secure_channel());
-            let chunk = secure_channel.verify_and_remove_security(chunk.data)?;
+            let chunk = secure_channel
+                .verify_and_remove_security(chunk.data, self.last_received_sequence_number)?;
             let chunk_info = chunk.chunk_info(&secure_channel)?;
             let decoding_options = secure_channel.decoding_options();
             (chunk, chunk_info, decoding_options)
@@ -234,6 +239,7 @@ impl TransportState {
 
         self.sequence_numbers
             .validate_and_increment(chunk_info.sequence_header.sequence_number)?;
+        self.last_received_sequence_number = chunk_info.sequence_header.sequence_number;
 
         // We do not care at all about incoming messages without a
         // corresponding request.

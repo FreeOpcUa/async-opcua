@@ -2,6 +2,7 @@ use opcua_types::{constants, Error, StatusCode};
 
 pub(crate) mod aes;
 pub(crate) mod rsa;
+pub(crate) mod rsadh;
 
 pub use aes::AesDerivedKeys;
 
@@ -160,13 +161,6 @@ pub(crate) trait SecurityPolicyImpl {
     /// `signature`.
     fn symmetric_sign(keys: &AesDerivedKeys, state: &mut EncryptionState<'_>) -> Result<(), Error>;
 
-    /// Verify that the data in `data` was signed using `keys`.
-    fn symmetric_verify_signature(
-        keys: &AesDerivedKeys,
-        data: &[u8],
-        signature: &[u8],
-    ) -> Result<(), Error>;
-
     /// Sign and encrypt the data in `state` using `keys`.
     fn symmetric_sign_and_encrypt(
         keys: &AesDerivedKeys,
@@ -177,12 +171,7 @@ pub(crate) trait SecurityPolicyImpl {
     fn symmetric_verify(
         keys: &AesDerivedKeys,
         state: &mut DecryptionState<'_>,
-    ) -> Result<(), Error> {
-        state.copy_unencrypted();
-        let (data, signature) = state.buffers_for_verification()?;
-        Self::symmetric_verify_signature(keys, data, signature)?;
-        state.set_verified_without_padding()
-    }
+    ) -> Result<(), Error>;
 
     /// Decrypt the chunk in `state` using `keys`, verify its signature, and remove its padding.
     fn symmetric_decrypt_and_verify(
@@ -350,10 +339,9 @@ impl SecurityPolicyImpl for NonePolicy {
         ))
     }
 
-    fn symmetric_verify_signature(
+    fn symmetric_verify(
         _keys: &AesDerivedKeys,
-        _data: &[u8],
-        _signature: &[u8],
+        _state: &mut DecryptionState<'_>,
     ) -> Result<(), Error> {
         Err(Error::new(
             StatusCode::BadInternalError,

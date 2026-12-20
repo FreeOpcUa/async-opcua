@@ -29,7 +29,10 @@ enum SendBufferState {
 
 #[derive(Debug)]
 enum PendingPayload {
-    Chunk(MessageChunk),
+    Chunk {
+        chunk: MessageChunk,
+        sequence_number: u32,
+    },
     Ack(AcknowledgeMessage),
     Error(ErrorMessage),
 }
@@ -48,8 +51,11 @@ pub struct SendBuffer {
     chunks: VecDeque<PendingPayload>,
     /// The last request id
     last_request_id: u32,
-    /// Last sent sequence number
+    /// Sequence number of the next chunk to be written.
     sequence_numbers: SequenceNumberHandle,
+    /// Sequence number of the last chunk encoded to the out-buffer, or 0 if there is none.
+    /// Authenticated encryption builds each chunk's initialization vector from this.
+    last_sent_sequence_number: u32,
     /// Maximum size of a message, total. Use 0 for no limit
     pub max_message_size: usize,
     /// Maximum number of chunks in a message.
@@ -80,6 +86,7 @@ impl SendBuffer {
             chunks: VecDeque::with_capacity(max_chunk_count),
             last_request_id: 1000,
             sequence_numbers: SequenceNumberHandle::new(sequence_numbers_legacy),
+            last_sent_sequence_number: 0,
             max_message_size,
             max_chunk_count,
             send_buffer_size: buffer_size,
@@ -98,7 +105,26 @@ impl SendBuffer {
         };
 
         let size = match next_chunk {
-            PendingPayload::Chunk(c) => secure_channel.apply_security(&c, self.buffer.get_mut())?,
+            PendingPayload::Chunk {
+                chunk,
+                sequence_number,
+            } => {
+                debug_assert_eq!(
+                    chunk
+                        .chunk_info(secure_channel)
+                        .map(|info| info.sequence_header.sequence_number)
+                        .ok(),
+                    Some(sequence_number),
+                    "Queued sequence number does not match the chunk"
+                );
+                let size = secure_channel.apply_security(
+                    &chunk,
+                    self.last_sent_sequence_number,
+                    self.buffer.get_mut(),
+                )?;
+                self.last_sent_sequence_number = sequence_number;
+                size
+            }
             PendingPayload::Ack(a) => {
                 a.encode(&mut self.buffer)?;
                 self.buffer.position() as usize
@@ -170,12 +196,21 @@ impl SendBuffer {
             )
             .with_context(Some(request_id), Some(message.request_handle())))
         } else {
-            // Sequence number monotonically increases per chunk
+            // Sequence number monotonically increases per chunk, and the chunker numbered
+            // the chunks the same way.
+            let mut sequence_numbers = self.sequence_numbers.clone();
             self.sequence_numbers.increment(chunk_count as u32);
 
             // Send chunks
             self.chunks
-                .extend(self.chunk_scratch.drain(..).map(PendingPayload::Chunk));
+                .extend(self.chunk_scratch.drain(..).map(|chunk| {
+                    let sequence_number = sequence_numbers.current();
+                    sequence_numbers.increment(1);
+                    PendingPayload::Chunk {
+                        chunk,
+                        sequence_number,
+                    }
+                }));
             Ok(request_id)
         }
     }

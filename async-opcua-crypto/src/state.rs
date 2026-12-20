@@ -8,6 +8,51 @@ use crate::PaddingInfo;
 /// the 1-byte chunk type. The message size is a little-endian `u32`.
 pub const MESSAGE_SIZE_OFFSET: usize = 3 + 1;
 
+/// Per-chunk values that authenticated encryption mixes into the initialization vector,
+/// see OPC UA Part 6, 6.8.1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkContext {
+    /// The token ID in the chunk's security header. Asymmetric chunks have none; use 0.
+    pub token_id: u32,
+    /// The sequence number of the last chunk sent in the same direction on this secure
+    /// channel, or 0 for the first chunk.
+    pub last_sequence_number: u32,
+}
+
+impl ChunkContext {
+    /// Create a chunk context.
+    pub fn new(token_id: u32, last_sequence_number: u32) -> Self {
+        Self {
+            token_id,
+            last_sequence_number,
+        }
+    }
+
+    /// The initialization vector for this chunk: `base_iv` with its first 8 bytes XORed
+    /// with the token ID and the last sequence number, each a little-endian UInt32.
+    pub(crate) fn chunk_iv(&self, base_iv: &[u8]) -> Result<Vec<u8>, Error> {
+        if base_iv.len() < 8 {
+            return Err(Error::new(
+                StatusCode::BadInternalError,
+                format!(
+                    "Initialization vector of {} bytes is too short",
+                    base_iv.len()
+                ),
+            ));
+        }
+        let mut iv = base_iv.to_vec();
+        let mask = self
+            .token_id
+            .to_le_bytes()
+            .into_iter()
+            .chain(self.last_sequence_number.to_le_bytes());
+        for (byte, mask) in iv.iter_mut().zip(mask) {
+            *byte ^= mask;
+        }
+        Ok(iv)
+    }
+}
+
 /// Wrapper around an in-progress encryption pass. Given to the policy
 /// to sign and encrypt a message chunk.
 ///
@@ -19,6 +64,7 @@ pub struct EncryptionState<'a> {
     dst: &'a mut [u8],
     encrypted_range: Range<usize>,
     signed_range: Range<usize>,
+    context: ChunkContext,
 }
 
 impl<'a> EncryptionState<'a> {
@@ -31,12 +77,14 @@ impl<'a> EncryptionState<'a> {
     ///    offset of the sequence header.
     ///  - `signature_size` is the size of the signature appended to the chunk.
     ///  - `padding` is how the chunk must be padded before encryption, if at all.
+    ///  - `context` identifies the chunk for authenticated encryption.
     pub fn new(
         chunk: &[u8],
         dst: &'a mut [u8],
         header_size: usize,
         signature_size: usize,
         padding: Option<PaddingInfo>,
+        context: ChunkContext,
     ) -> Result<Self, Error> {
         if header_size < MESSAGE_SIZE_OFFSET + 4 || header_size > chunk.len() {
             return Err(Error::new(
@@ -68,6 +116,7 @@ impl<'a> EncryptionState<'a> {
             signed_range: 0..signed_end,
             src,
             dst,
+            context,
         };
         state.set_message_size(state.src.len())?;
         Ok(state)
@@ -161,6 +210,27 @@ impl<'a> EncryptionState<'a> {
         self.src.split_at_mut(self.signed_range.end)
     }
 
+    /// The chunk context, for building the initialization vector.
+    pub(crate) fn context(&self) -> ChunkContext {
+        self.context
+    }
+
+    /// Buffers for authenticated encryption: the associated data (the headers), the plain
+    /// text, where to write the cipher text, and where to write the tag. The cipher text
+    /// goes to the same offsets in the output as the plain text has in the working buffer,
+    /// and the tag goes where the signature goes.
+    pub(crate) fn buffers_for_aead_encryption(&mut self) -> AeadEncryptionBuffers<'_> {
+        let header_size = self.encrypted_range.start;
+        let signed_end = self.signed_range.end;
+        let (out, rest) = self.dst[header_size..].split_at_mut(signed_end - header_size);
+        AeadEncryptionBuffers {
+            associated_data: &self.src[..header_size],
+            plain_text: &self.src[header_size..signed_end],
+            cipher_text: out,
+            tag: &mut rest[..self.src.len() - signed_end],
+        }
+    }
+
     pub(crate) fn buffers_for_encryption(&mut self) -> (&mut [u8], &mut [u8]) {
         (
             &mut self.src[self.encrypted_range.clone()],
@@ -181,6 +251,7 @@ pub struct DecryptionState<'a> {
     dst: Vec<u8>,
     header_size: usize,
     signature_size: usize,
+    context: ChunkContext,
     /// End of the message within `dst`, set once the signature is verified and the padding
     /// is removed.
     message_end: Option<usize>,
@@ -193,7 +264,13 @@ impl<'a> DecryptionState<'a> {
     ///  - `header_size` is the size of the headers before the encrypted range, i.e. the
     ///    offset of the sequence header.
     ///  - `signature_size` is the size of the signature at the end of the decrypted data.
-    pub fn new(chunk: &'a [u8], header_size: usize, signature_size: usize) -> Result<Self, Error> {
+    ///  - `context` identifies the chunk for authenticated encryption.
+    pub fn new(
+        chunk: &'a [u8],
+        header_size: usize,
+        signature_size: usize,
+        context: ChunkContext,
+    ) -> Result<Self, Error> {
         if header_size < MESSAGE_SIZE_OFFSET + 4 || header_size > chunk.len() {
             return Err(Error::new(
                 StatusCode::BadDecodingError,
@@ -210,6 +287,7 @@ impl<'a> DecryptionState<'a> {
             dst,
             header_size,
             signature_size,
+            context,
             message_end: None,
         })
     }
@@ -255,6 +333,48 @@ impl<'a> DecryptionState<'a> {
             &self.src[self.header_size..],
             &mut self.dst[self.header_size..],
         )
+    }
+
+    /// The chunk context, for building the initialization vector.
+    pub(crate) fn context(&self) -> ChunkContext {
+        self.context
+    }
+
+    /// Buffers for authenticated decryption: the associated data (the headers), the cipher
+    /// text, the tag at the end of the chunk, and where to write the plain text.
+    /// Call [`DecryptionState::set_verified_after_aead`] once decryption succeeds.
+    pub(crate) fn buffers_for_aead_decryption(
+        &mut self,
+    ) -> Result<AeadDecryptionBuffers<'_>, Error> {
+        let tag_start = self
+            .src
+            .len()
+            .checked_sub(self.signature_size)
+            .filter(|start| *start >= self.header_size)
+            .ok_or_else(|| {
+                Error::new(
+                    StatusCode::BadSecurityChecksFailed,
+                    format!(
+                        "Message chunk of {} bytes is too short for a {} byte tag",
+                        self.src.len(),
+                        self.signature_size
+                    ),
+                )
+            })?;
+        self.dst.resize(tag_start, 0);
+        Ok(AeadDecryptionBuffers {
+            associated_data: &self.src[..self.header_size],
+            cipher_text: &self.src[self.header_size..tag_start],
+            tag: &self.src[tag_start..],
+            plain_text: &mut self.dst[self.header_size..],
+        })
+    }
+
+    /// Mark the message as verified after authenticated decryption: everything after the
+    /// headers is the message, with no padding or signature. Only call this once decryption
+    /// has succeeded.
+    pub(crate) fn set_verified_after_aead(&mut self) {
+        self.message_end = Some(self.dst.len());
     }
 
     /// Set the number of bytes written to the buffer from
@@ -367,6 +487,22 @@ impl<'a> DecryptionState<'a> {
     }
 }
 
+/// Buffers for authenticated encryption, see [`EncryptionState::buffers_for_aead_encryption`].
+pub(crate) struct AeadEncryptionBuffers<'a> {
+    pub associated_data: &'a [u8],
+    pub plain_text: &'a [u8],
+    pub cipher_text: &'a mut [u8],
+    pub tag: &'a mut [u8],
+}
+
+/// Buffers for authenticated decryption, see [`DecryptionState::buffers_for_aead_decryption`].
+pub(crate) struct AeadDecryptionBuffers<'a> {
+    pub associated_data: &'a [u8],
+    pub cipher_text: &'a [u8],
+    pub tag: &'a [u8],
+    pub plain_text: &'a mut [u8],
+}
+
 /// Room for an extra block when decrypting, which some algorithms need.
 const MAX_BLOCK_SLACK: usize = 16;
 
@@ -375,6 +511,10 @@ mod tests {
     use super::*;
 
     const HEADER: usize = 12;
+    const CTX: ChunkContext = ChunkContext {
+        token_id: 1,
+        last_sequence_number: 1,
+    };
 
     fn state(
         chunk_len: usize,
@@ -384,7 +524,7 @@ mod tests {
         let chunk = vec![0xAAu8; chunk_len];
         let mut dst = vec![0u8; 1024];
         let state =
-            EncryptionState::new(&chunk, &mut dst, HEADER, signature_size, padding).unwrap();
+            EncryptionState::new(&chunk, &mut dst, HEADER, signature_size, padding, CTX).unwrap();
         (
             state.src.clone(),
             state.signed_range.clone(),
@@ -465,12 +605,12 @@ mod tests {
     fn rejects_chunk_shorter_than_its_headers() {
         let chunk = vec![0u8; 10];
         let mut dst = vec![0u8; 64];
-        assert!(EncryptionState::new(&chunk, &mut dst, HEADER, 0, None).is_err());
-        assert!(EncryptionState::new(&chunk, &mut dst, 4, 0, None).is_err());
+        assert!(EncryptionState::new(&chunk, &mut dst, HEADER, 0, None, CTX).is_err());
+        assert!(EncryptionState::new(&chunk, &mut dst, 4, 0, None, CTX).is_err());
     }
 
     fn decrypted(data: &[u8], signature_size: usize) -> DecryptionState<'_> {
-        let mut state = DecryptionState::new(data, HEADER, signature_size).unwrap();
+        let mut state = DecryptionState::new(data, HEADER, signature_size, CTX).unwrap();
         state.copy_unencrypted();
         state
     }
@@ -515,7 +655,7 @@ mod tests {
             chunk.extend((0..body).map(|i| i as u8));
             let mut dst = vec![0u8; 4096];
             let state =
-                EncryptionState::new(&chunk, &mut dst, HEADER, signature_size, Some(padding))
+                EncryptionState::new(&chunk, &mut dst, HEADER, signature_size, Some(padding), CTX)
                     .unwrap();
             let sent = state.data().to_vec();
 
@@ -578,5 +718,21 @@ mod tests {
         let received = state.finish().unwrap();
         assert_eq!(&received[HEADER..], &[1, 2, 3]);
         assert_eq!(message_size(&received) as usize, HEADER + 3);
+    }
+
+    #[test]
+    fn chunk_iv_xors_token_and_last_sequence_number() {
+        let base = [0xAAu8; 12];
+        let iv = ChunkContext::new(0x0403_0201, 0x0807_0605)
+            .chunk_iv(&base)
+            .unwrap();
+        // Little-endian token ID, then little-endian last sequence number, the rest untouched.
+        let expected: Vec<u8> = [1u8, 2, 3, 4, 5, 6, 7, 8]
+            .iter()
+            .map(|b| b ^ 0xAA)
+            .chain([0xAA; 4])
+            .collect();
+        assert_eq!(iv, expected);
+        assert!(ChunkContext::new(1, 1).chunk_iv(&[0; 7]).is_err());
     }
 }

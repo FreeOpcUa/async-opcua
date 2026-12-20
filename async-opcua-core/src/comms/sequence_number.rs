@@ -45,7 +45,13 @@ impl SequenceNumberHandle {
         self.is_legacy
     }
 
-    pub(crate) fn set_is_legacy(&mut self, is_legacy: bool) {
+    /// Switch between legacy and non-legacy sequence numbers.
+    ///
+    /// A server only learns which to use from the security policy of the first
+    /// OpenSecureChannel request, so it starts out with legacy sequence numbers and switches
+    /// once it knows. This must happen before the request's own sequence number is
+    /// validated, while the handle is still at its initial value.
+    pub fn set_is_legacy(&mut self, is_legacy: bool) {
         if is_legacy == self.is_legacy {
             return;
         }
@@ -231,5 +237,31 @@ mod tests {
         assert_eq!(seq.current(), 0);
         assert!(seq.validate_and_increment(0).is_ok());
         assert_eq!(seq.current(), 1);
+    }
+
+    #[test]
+    fn server_switches_to_non_legacy_on_open_secure_channel() {
+        // The server starts out legacy, and the client numbers its first chunk 0.
+        let mut receive = SequenceNumberHandle::new(true);
+        receive.set_is_legacy(false);
+        for sequence_number in 0..3 {
+            receive.validate_and_increment(sequence_number).unwrap();
+        }
+
+        // The server's first chunk, the OpenSecureChannel response, is numbered 0 too.
+        let mut send = SequenceNumberHandle::new(true);
+        send.set_is_legacy(false);
+        assert_eq!(send.current(), 0);
+
+        // Switching after the request's sequence number is validated is too late: the handle
+        // looks unused, resets, and rejects the client's second chunk.
+        let mut late = SequenceNumberHandle::new(true);
+        late.validate_and_increment(0).unwrap();
+        late.set_is_legacy(false);
+        assert!(late.validate_and_increment(1).is_err());
+
+        // Switching to the mode already in use changes nothing, as on a renewal.
+        receive.set_is_legacy(false);
+        receive.validate_and_increment(3).unwrap();
     }
 }

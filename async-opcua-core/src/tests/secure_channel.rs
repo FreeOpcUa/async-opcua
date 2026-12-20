@@ -232,3 +232,198 @@ fn symmetric_sign_and_encrypt_message_chunk_basic256sha256() {
         SecurityPolicy::Basic256Sha256,
     );
 }
+
+mod open_secure_channel_binding {
+    use opcua_crypto::{KeySize, PrivateKey, SecureChannelRole, SecurityPolicy, X509};
+    use opcua_types::{
+        ByteString, MessageSecurityMode, OpenSecureChannelRequest, RequestHeader,
+        SecurityTokenRequestType, StatusCode,
+    };
+
+    use crate::{
+        comms::{
+            chunker::Chunker, secure_channel::SecureChannel, sequence_number::SequenceNumberHandle,
+        },
+        tests::{make_open_secure_channel_response, make_test_cert_2048},
+        RequestMessage, ResponseMessage,
+    };
+
+    fn channel(
+        role: SecureChannelRole,
+        policy: SecurityPolicy,
+        own: &(X509, PrivateKey),
+        remote: &X509,
+    ) -> SecureChannel {
+        let mut channel = SecureChannel::new_no_certificate_store_with_role(role);
+        channel.set_security_mode(MessageSecurityMode::SignAndEncrypt);
+        channel.set_security_policy(policy);
+        channel.set_cert(Some(own.0.clone()));
+        channel.set_private_key(Some(own.1.clone()));
+        channel.set_remote_cert(Some(remote.clone()));
+        channel
+    }
+
+    fn request(request_handle: u32) -> RequestMessage {
+        OpenSecureChannelRequest {
+            request_header: RequestHeader {
+                request_handle,
+                ..Default::default()
+            },
+            client_protocol_version: 0,
+            request_type: SecurityTokenRequestType::Issue,
+            security_mode: MessageSecurityMode::SignAndEncrypt,
+            client_nonce: ByteString::null(),
+            requested_lifetime: 1000,
+        }
+        .into()
+    }
+
+    fn response() -> ResponseMessage {
+        make_open_secure_channel_response().into()
+    }
+
+    /// Encode a single chunk message and apply the channel's security to it.
+    fn seal(channel: &SecureChannel, message: &impl crate::Message) -> Vec<u8> {
+        let chunks =
+            Chunker::encode(SequenceNumberHandle::new(false), 1, 0, 0, channel, message).unwrap();
+        assert_eq!(chunks.len(), 1);
+        let mut out = vec![0u8; chunks[0].data.len() + 4096];
+        let size = channel.apply_security(&chunks[0], 0, &mut out).unwrap();
+        out.truncate(size);
+        out
+    }
+
+    /// Part 6, 6.7.5: with the secure channel enhancements, the first OpenSecureChannel
+    /// response signs the request's signature too, and its signature is the channel
+    /// thumbprint. Renewals sign as before.
+    #[test]
+    fn rsa_dh_response_signature_covers_the_request_signature() {
+        let policy = SecurityPolicy::RsaDhAesGcm;
+        let client_keys = make_test_cert_2048();
+        let server_keys = make_test_cert_2048();
+        let client = channel(
+            SecureChannelRole::Client,
+            policy,
+            &client_keys,
+            &server_keys.0,
+        );
+        let mut server = channel(
+            SecureChannelRole::Server,
+            policy,
+            &server_keys,
+            &client_keys.0,
+        );
+
+        server
+            .verify_and_remove_security_server(seal(&client, &request(1)).into(), 0)
+            .unwrap();
+        let response_bytes = seal(&server, &response());
+
+        // A client that sent a different request rejects the response.
+        let other_client = channel(
+            SecureChannelRole::Client,
+            policy,
+            &client_keys,
+            &server_keys.0,
+        );
+        seal(&other_client, &request(2));
+        let err = other_client
+            .verify_and_remove_security(response_bytes.clone().into(), 0)
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::BadSecurityChecksFailed);
+
+        client
+            .verify_and_remove_security(response_bytes.clone().into(), 0)
+            .unwrap();
+
+        // The RSA-DH OpenSecureChannel is not encrypted, so the signature ends the chunk.
+        let signature_size = server_keys.1.size();
+        let thumbprint = client.channel_thumbprint().unwrap();
+        assert_eq!(
+            thumbprint,
+            response_bytes[response_bytes.len() - signature_size..]
+        );
+        assert_eq!(server.channel_thumbprint(), Some(thumbprint.clone()));
+
+        // A renewal is signed without the request signature, and keeps the thumbprint. The
+        // client would reject the response if the server signed the renewal request's
+        // signature into it.
+        server
+            .verify_and_remove_security_server(seal(&client, &request(3)).into(), 0)
+            .unwrap();
+        client
+            .verify_and_remove_security(seal(&server, &response()).into(), 0)
+            .unwrap();
+        assert_eq!(client.channel_thumbprint(), Some(thumbprint.clone()));
+        assert_eq!(server.channel_thumbprint(), Some(thumbprint));
+    }
+
+    /// Policies without the enhancements have no thumbprint, and sign as before.
+    #[test]
+    fn basic256sha256_has_no_channel_thumbprint() {
+        let policy = SecurityPolicy::Basic256Sha256;
+        let client_keys = make_test_cert_2048();
+        let server_keys = make_test_cert_2048();
+        let client = channel(
+            SecureChannelRole::Client,
+            policy,
+            &client_keys,
+            &server_keys.0,
+        );
+        let mut server = channel(
+            SecureChannelRole::Server,
+            policy,
+            &server_keys,
+            &client_keys.0,
+        );
+
+        server
+            .verify_and_remove_security_server(seal(&client, &request(1)).into(), 0)
+            .unwrap();
+        client
+            .verify_and_remove_security(seal(&server, &response()).into(), 0)
+            .unwrap();
+        assert_eq!(client.channel_thumbprint(), None);
+        assert_eq!(server.channel_thumbprint(), None);
+    }
+
+    /// Part 6, 6.7.4: the client rejects a response signed by any certificate other than
+    /// that of the server it opened the channel to.
+    #[test]
+    fn client_rejects_a_response_from_another_certificate() {
+        for policy in [SecurityPolicy::RsaDhAesGcm, SecurityPolicy::Basic256Sha256] {
+            let client_keys = make_test_cert_2048();
+            let server_keys = make_test_cert_2048();
+            let impostor_keys = make_test_cert_2048();
+            let client = channel(
+                SecureChannelRole::Client,
+                policy,
+                &client_keys,
+                &server_keys.0,
+            );
+            let mut impostor = channel(
+                SecureChannelRole::Server,
+                policy,
+                &impostor_keys,
+                &client_keys.0,
+            );
+
+            // The impostor answers a request addressed to it, since it cannot accept one
+            // addressed to the real server.
+            let decoy = channel(
+                SecureChannelRole::Client,
+                policy,
+                &client_keys,
+                &impostor_keys.0,
+            );
+            seal(&client, &request(1));
+            impostor
+                .verify_and_remove_security_server(seal(&decoy, &request(1)).into(), 0)
+                .unwrap();
+            let err = client
+                .verify_and_remove_security(seal(&impostor, &response()).into(), 0)
+                .unwrap_err();
+            assert_eq!(err.status(), StatusCode::BadCertificateInvalid, "{policy}");
+        }
+    }
+}

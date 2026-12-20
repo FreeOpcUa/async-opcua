@@ -78,6 +78,11 @@ pub async fn run_connect_tests(runner: &Runner, ctx: &mut ClientTestState) {
             SecurityPolicy::Basic256,
             MessageSecurityMode::SignAndEncrypt,
         ),
+        (SecurityPolicy::RsaDhAesGcm, MessageSecurityMode::Sign),
+        (
+            SecurityPolicy::RsaDhAesGcm,
+            MessageSecurityMode::SignAndEncrypt,
+        ),
     ] {
         runner
             .run_test(

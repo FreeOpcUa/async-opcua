@@ -222,6 +222,10 @@ impl<T: RsaDhSecurityPolicy + 'static> SecurityPolicyImpl for RsaDhPolicy<T> {
         false
     }
 
+    fn secure_channel_enhancements() -> bool {
+        true
+    }
+
     fn asymmetric_padding_info(_remote_key_size: usize) -> Option<super::PaddingInfo> {
         None
     }
@@ -262,8 +266,8 @@ impl<T: RsaDhSecurityPolicy + 'static> SecurityPolicyImpl for RsaDhPolicy<T> {
         _remote_public_key: &Self::TPublicKey,
         state: &mut EncryptionState<'_>,
     ) -> Result<usize, Error> {
-        let (data, signature) = state.buffers_for_signing();
-        Self::asymmetric_sign(own_private_key, data, signature)?;
+        let (data, signature) = state.buffers_for_asymmetric_signing();
+        Self::asymmetric_sign(own_private_key, &data, signature)?;
         state.copy_data_to_output();
         Ok(state.encrypted_data_length())
     }
@@ -283,8 +287,8 @@ impl<T: RsaDhSecurityPolicy + 'static> SecurityPolicyImpl for RsaDhPolicy<T> {
         state: &mut DecryptionState<'_>,
     ) -> Result<(), Error> {
         state.copy_unencrypted();
-        let (data, signature) = state.buffers_for_verification()?;
-        Self::verify_rsa_signature(remote_public_key, data, signature)?;
+        let (data, signature) = state.buffers_for_asymmetric_verification()?;
+        Self::verify_rsa_signature(remote_public_key, &data, signature)?;
         state.set_verified_without_padding()
     }
 

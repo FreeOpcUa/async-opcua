@@ -8,7 +8,7 @@ use std::{
 };
 
 use opcua_core::{comms::secure_channel::SecureChannel, trace_read_lock, trace_write_lock};
-use opcua_crypto::{random, CertificateStore, SecurityPolicy, X509};
+use opcua_crypto::{random, CertificateStore, SecurityPolicy, SessionSignatureContext, X509};
 use parking_lot::RwLock;
 use tokio::sync::Notify;
 use tracing::{error, info, warn};
@@ -168,26 +168,32 @@ impl SessionManager {
         let server_cert = channel.cert();
         let server_pkey = channel.private_key().cloned();
 
-        let server_signature = if let Some(pkey) = &server_pkey {
-            opcua_crypto::create_signature_data(
-                pkey,
-                security_policy,
-                &request.client_certificate,
-                &request.client_nonce,
-            )
-            .unwrap_or_else(|err| {
-                error!(
-                    "Cannot create signature data from private key, check log and error {:?}",
-                    err
-                );
-                SignatureData::null()
-            })
-        } else {
-            SignatureData::null()
-        };
-
         let authentication_token = NodeId::new(0, random::byte_string(32));
         let server_nonce = random::byte_string(self.info.config.session_nonce_length);
+
+        let server_signature = match &server_pkey {
+            Some(pkey) if security_policy != SecurityPolicy::None => {
+                let context = SessionSignatureContext {
+                    server_certificate: server_cert.clone(),
+                    client_certificate: client_certificate.clone(),
+                    client_nonce: request.client_nonce.as_ref().to_vec(),
+                    ..channel.session_signature_context()
+                };
+                context
+                    .server_signature_data(security_policy, server_nonce.as_ref())
+                    .and_then(|data| {
+                        opcua_crypto::create_signature_data(pkey, security_policy, &data)
+                    })
+                    .unwrap_or_else(|err| {
+                        error!(
+                            "Cannot create signature data from private key, check log and error {:?}",
+                            err
+                        );
+                        SignatureData::null()
+                    })
+            }
+            _ => SignatureData::null(),
+        };
         let server_certificate = server_cert
             .as_ref()
             .map(|c| c.as_byte_string())
@@ -208,6 +214,7 @@ impl SessionManager {
             server_cert,
             server_pkey,
             server_nonce.clone(),
+            request.client_nonce.clone(),
             request.session_name.clone(),
             request.client_description.clone(),
             channel.security_mode(),
@@ -247,26 +254,23 @@ impl SessionManager {
     fn verify_client_signature(
         security_policy: SecurityPolicy,
         session: &Session,
+        channel: &SecureChannel,
         client_signature: &SignatureData,
     ) -> Result<(), Error> {
         if let Some(client_certificate) = session.client_certificate() {
-            // The client signs the server certificate it received in CreateSession,
-            // which is the one stored on the session.
-            if let Some(server_certificate) = session.server_certificate() {
-                opcua_crypto::verify_signature_data(
-                    client_signature,
-                    security_policy,
-                    client_certificate,
-                    server_certificate,
-                    session.session_nonce().as_ref(),
-                )?;
-                Ok(())
-            } else {
-                Err(Error::new(
-                    StatusCode::BadUnexpectedError,
-                    "Client signature verification failed, server has no server certificate",
-                ))
-            }
+            // The client signs the server certificate it received in CreateSession, which is
+            // the one stored on the session, and with the secure channel enhancements the
+            // channel the request came on.
+            let data = session
+                .signature_context(channel)
+                .client_signature_data(security_policy, session.session_nonce().as_ref())?;
+            opcua_crypto::verify_signature_data(
+                client_signature,
+                security_policy,
+                client_certificate,
+                &data,
+            )?;
+            Ok(())
         } else {
             Err(Error::new(
                 StatusCode::BadUnexpectedError,
@@ -581,14 +585,14 @@ pub(crate) async fn activate_session(
     let security_policy = channel.security_policy();
     let security_mode = channel.security_mode();
     let secure_channel_id = channel.secure_channel_id();
-    let (endpoint_url, session_nonce, server_cert, server_pkey, session_lck, info) = {
+    let (endpoint_url, session_nonce, signature_context, server_pkey, session_lck, info) = {
         let mgr = trace_read_lock!(mgr_lck);
         let Some(session_lck) = mgr.find_by_token(&request.request_header.authentication_token)
         else {
             return Err(StatusCode::BadSessionIdInvalid);
         };
 
-        let (endpoint_url, session_nonce, server_cert, server_pkey) = {
+        let (endpoint_url, session_nonce, signature_context, server_pkey) = {
             let session = trace_read_lock!(session_lck);
             session.validate_timed_out()?;
 
@@ -607,20 +611,21 @@ pub(crate) async fn activate_session(
                 SessionManager::verify_client_signature(
                     security_policy,
                     &session,
+                    channel,
                     &request.client_signature,
                 )?;
             }
             (
                 endpoint_url,
                 session.session_nonce().clone(),
-                session.server_certificate().cloned(),
+                session.signature_context(channel),
                 session.server_private_key().cloned(),
             )
         };
         (
             endpoint_url,
             session_nonce,
-            server_cert,
+            signature_context,
             server_pkey,
             session_lck,
             mgr.info.clone(),
@@ -643,7 +648,7 @@ pub(crate) async fn activate_session(
             security_mode,
             request.user_identity_token.clone(),
             &session_nonce,
-            &server_cert,
+            &signature_context,
             &server_pkey,
         )
         .await?;
@@ -779,6 +784,7 @@ mod tests {
             None,
             None,
             initial_nonce.clone(),
+            opcua_types::ByteString::null(),
             UAString::from("nonce-check-test"),
             ApplicationDescription::default(),
             MessageSecurityMode::None,
@@ -870,6 +876,7 @@ mod tests {
             None,
             None,
             random::byte_string(32),
+            opcua_types::ByteString::null(),
             UAString::from("transfer-test"),
             ApplicationDescription::default(),
             mode,
@@ -972,6 +979,7 @@ mod tests {
                 None,
                 None,
                 random::byte_string(32),
+                opcua_types::ByteString::null(),
                 UAString::from("anonymous-transfer-test"),
                 ApplicationDescription::default(),
                 mode,
@@ -1012,6 +1020,7 @@ mod tests {
             None,
             None,
             random::byte_string(32),
+            opcua_types::ByteString::null(),
             UAString::from("eviction-test"),
             ApplicationDescription::default(),
             MessageSecurityMode::None,

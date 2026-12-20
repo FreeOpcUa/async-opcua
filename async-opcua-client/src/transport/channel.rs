@@ -10,7 +10,9 @@ use opcua_core::{
     comms::secure_channel::SecureChannel, sync::RwLock, trace_read_lock, trace_write_lock,
     RequestMessage, ResponseMessage,
 };
-use opcua_crypto::{CertificateStore, PrivateKey, SecureChannelRole, SecurityPolicy, X509};
+use opcua_crypto::{
+    CertificateStore, PrivateKey, SecureChannelRole, SecurityPolicy, SessionSignatureContext, X509,
+};
 use opcua_types::{
     ByteString, CloseSecureChannelRequest, ContextOwned, Error, IntegerId, NodeId, RequestHeader,
     SecurityTokenRequestType, StatusCode,
@@ -51,6 +53,9 @@ pub struct AsyncSecureChannel {
     /// response. The next ActivateSession uses it to prove possesion of the client certificate
     /// and user token (Part 4, 5.7.3).
     session_nonce: ArcSwap<ByteString>,
+    /// The client nonce sent in CreateSession, which the session handshake signatures cover
+    /// with the secure channel enhancements (Part 4, 6.1.8).
+    session_client_nonce: ArcSwap<ByteString>,
 }
 
 /// Event loop for a secure channel. This must be polled to make progress.
@@ -86,11 +91,14 @@ impl AsyncSecureChannel {
     pub(crate) fn update_from_created_session(
         &self,
         nonce: &ByteString,
+        client_nonce: &ByteString,
         certificate: Option<X509>,
         auth_token: &NodeId,
     ) -> Result<(), Error> {
         let mut secure_channel = trace_write_lock!(self.secure_channel);
         self.set_session_nonce(secure_channel.security_policy(), nonce)?;
+        self.session_client_nonce
+            .store(Arc::new(client_nonce.clone()));
         secure_channel.set_remote_cert(certificate);
         self.set_auth_token(auth_token.clone());
         Ok(())
@@ -127,6 +135,21 @@ impl AsyncSecureChannel {
     /// Forget the session nonce, when the session is abandoned for a new one.
     pub(crate) fn clear_session_nonce(&self) {
         self.session_nonce.store(Arc::new(ByteString::null()));
+        self.session_client_nonce
+            .store(Arc::new(ByteString::null()));
+    }
+
+    /// What the session handshake signatures of the current session cover on this channel,
+    /// apart from the server nonce. The server certificate is the one the session was
+    /// created with, which is also the one the channel was opened to.
+    pub(crate) fn session_signature_context(&self) -> SessionSignatureContext {
+        let secure_channel = trace_read_lock!(self.secure_channel);
+        SessionSignatureContext {
+            server_certificate: secure_channel.remote_cert(),
+            client_certificate: secure_channel.cert(),
+            client_nonce: self.session_client_nonce.load().as_ref().as_ref().to_vec(),
+            ..secure_channel.session_signature_context()
+        }
     }
 
     pub(crate) fn security_policy(&self) -> SecurityPolicy {
@@ -208,6 +231,7 @@ impl AsyncSecureChannel {
             channel_lifetime,
             encoding_context,
             session_nonce: ArcSwap::from_pointee(ByteString::null()),
+            session_client_nonce: ArcSwap::from_pointee(ByteString::null()),
         }
     }
 

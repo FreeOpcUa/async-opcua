@@ -85,6 +85,18 @@ pub(crate) trait SecurityPolicyImpl {
         false
     }
 
+    /// Hash a DER encoded certificate with the policy's CertificateThumbprintAlgorithm.
+    /// Only required for policies with secure channel enhancements enabled.
+    fn certificate_thumbprint(_certificate: &[u8]) -> Result<Vec<u8>, Error> {
+        Err(Error::new(
+            StatusCode::BadSecurityPolicyRejected,
+            format!(
+                "Security policy {} has no certificate thumbprint algorithm",
+                Self::uri()
+            ),
+        ))
+    }
+
     /// Get the plain text block size used by this policy.
     fn plain_text_block_size() -> usize;
 

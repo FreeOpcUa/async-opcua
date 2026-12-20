@@ -49,4 +49,5 @@ mod authentication;
 mod crypto;
 mod rsadh;
 mod security_policy;
+mod session_signature;
 mod validator;

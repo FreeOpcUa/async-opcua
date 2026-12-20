@@ -11,7 +11,7 @@ use std::fmt;
 use opcua_types::{
     status_code::StatusCode, ByteString, EncodingResult, Error, SignatureData, UAString,
 };
-use tracing::{error, trace};
+use tracing::trace;
 
 pub use crate::symmetric::{KeySize, PKey, PrivateKey, PublicKey, SymmetricKey};
 pub use crate::x509::{X509Data, X509Error, X509};
@@ -23,6 +23,7 @@ pub use certificate_validator::{
 };
 pub use policy::{PaddingInfo, SecureChannelRole, SymmetricKeys};
 pub use security_policy::SecurityPolicy;
+pub use session_signature::SessionSignatureContext;
 pub use state::{ChunkContext, DecryptionState, EncryptionState, MESSAGE_SIZE_OFFSET};
 pub use symmetric::key_exchange::{KeyExchange, SymmetricKeyPair};
 pub use thumbprint::Thumbprint;
@@ -39,6 +40,7 @@ mod certificate_validator;
 mod hash;
 pub mod random;
 mod security_policy;
+mod session_signature;
 mod state;
 mod thumbprint;
 mod user_identity;
@@ -107,19 +109,15 @@ pub(crate) mod algorithms {
     //pub const KEY_P_SHA256: &str = "http://docs.oasis-open.org/ws-sx/ws-secureconversation/200512/dk/p_sha256";
 }
 
-fn concat_data_and_nonce(data: &[u8], nonce: &[u8]) -> Vec<u8> {
-    let mut buffer: Vec<u8> = Vec::with_capacity(data.len() + nonce.len());
-    buffer.extend_from_slice(data);
-    buffer.extend_from_slice(nonce);
-    buffer
-}
-
-/// Creates a `SignatureData` object by signing the supplied certificate and nonce with a pkey
+/// Sign `data` for a `SignatureData`, as in the CreateSession and ActivateSession handshake.
+/// See [`SessionSignatureContext`] for the data to sign.
+///
+/// The algorithm URI is left empty for policies with the secure channel enhancements, as
+/// OPC UA Part 4, 7.36 requires.
 pub fn create_signature_data(
     signing_key: &PrivateKey,
     security_policy: SecurityPolicy,
-    contained_cert: &ByteString,
-    nonce: &ByteString,
+    data: &[u8],
 ) -> Result<SignatureData, Error> {
     let (algorithm, signature) = match security_policy {
         SecurityPolicy::Unknown => {
@@ -130,29 +128,14 @@ pub fn create_signature_data(
         }
         SecurityPolicy::None => (UAString::null(), ByteString::null()),
         security_policy => {
-            if contained_cert.is_null_or_empty() {
-                error!("Null certificate passed to create_signature_data");
-                return Err(Error::new(
-                    StatusCode::BadCertificateInvalid,
-                    "Cannot create signature, missing signing certificate",
-                ));
-            }
-            if nonce.is_null_or_empty() {
-                error!("Null nonce passed to create_signature_data");
-                return Err(Error::new(
-                    StatusCode::BadNonceInvalid,
-                    "Cannot create signature, missing nonce",
-                ));
-            }
-
-            let data = concat_data_and_nonce(contained_cert.as_ref(), nonce.as_ref());
-            let signing_key_size = signing_key.size();
-            let mut signature = vec![0u8; signing_key_size];
-            let _ = security_policy.asymmetric_sign(signing_key, &data, &mut signature)?;
-            (
-                UAString::from(security_policy.asymmetric_signature_algorithm()),
-                ByteString::from(&signature),
-            )
+            let mut signature = vec![0u8; signing_key.size()];
+            security_policy.asymmetric_sign(signing_key, data, &mut signature)?;
+            let algorithm = if security_policy.secure_channel_enhancements() {
+                UAString::null()
+            } else {
+                UAString::from(security_policy.asymmetric_signature_algorithm())
+            };
+            (algorithm, ByteString::from(&signature))
         }
     };
 
@@ -160,37 +143,32 @@ pub fn create_signature_data(
         algorithm,
         signature,
     };
-    trace!("Creating signature contained_cert = {:?}", signature_data);
+    trace!("Creating signature data = {:?}", signature_data);
     Ok(signature_data)
 }
 
-/// Verifies that the supplied signature data was produced by the signing cert. The contained cert and nonce are supplied so
-/// the signature can be verified against the expected data.
+/// Verify that `signature` is a signature of `data` by the private key of `signing_cert`.
+/// See [`SessionSignatureContext`] for the data that should have been signed.
+///
+/// The algorithm URI in the signature is ignored: the security policy decides it.
 pub fn verify_signature_data(
     signature: &SignatureData,
     security_policy: SecurityPolicy,
     signing_cert: &X509,
-    contained_cert: &X509,
-    contained_nonce: &[u8],
+    data: &[u8],
 ) -> EncodingResult<()> {
-    if let Ok(verification_key) = signing_cert.public_key() {
-        // This is the data that the should have been signed
-        let contained_cert = contained_cert.as_byte_string();
-        let data = concat_data_and_nonce(contained_cert.as_ref(), contained_nonce);
-
-        // Verify the signature
-        security_policy.asymmetric_verify_signature(
-            &verification_key,
-            &data,
-            signature.signature.as_ref(),
-        )?;
-        Ok(())
-    } else {
-        Err(Error::new(
+    let verification_key = signing_cert.public_key().map_err(|_| {
+        Error::new(
             StatusCode::BadUnexpectedError,
             "Signature verification failed, signing certificate has no public key to verify with",
-        ))
-    }
+        )
+    })?;
+    security_policy.asymmetric_verify_signature(
+        &verification_key,
+        data,
+        signature.signature.as_ref(),
+    )?;
+    Ok(())
 }
 
 #[derive(Debug)]

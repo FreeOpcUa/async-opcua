@@ -19,7 +19,7 @@ use opcua_core::handle::AtomicHandle;
 use opcua_core::sync::RwLock;
 use opcua_crypto::{
     legacy_decrypt_secret, verify_x509_identity_token, CertificateStore, PrivateKey,
-    SecurityPolicy, X509,
+    SecurityPolicy, SessionSignatureContext, X509,
 };
 use opcua_types::{
     profiles, status_code::StatusCode, ActivateSessionRequest, AnonymousIdentityToken,
@@ -335,8 +335,9 @@ impl ServerInfo {
     /// or that the token cannot be used with the end point. The return codes reflect the responses
     /// that ActivateSession would expect from a service call.
     ///
-    /// `server_certificate` and `server_pkey` are the server certificate and key the session
-    /// was created with, which the client used to encrypt or sign the token.
+    /// `server_pkey` is the key of the server certificate the session was created with, which
+    /// the client used to encrypt the token. `signature_context` describes the session and
+    /// the secure channel the request came on, which an X509 token's signature covers.
     #[allow(clippy::too_many_arguments)]
     pub async fn authenticate_endpoint(
         &self,
@@ -346,7 +347,7 @@ impl ServerInfo {
         security_mode: MessageSecurityMode,
         user_identity_token: ExtensionObject,
         server_nonce: &ByteString,
-        server_certificate: &Option<X509>,
+        signature_context: &SessionSignatureContext,
         server_pkey: &Option<PrivateKey>,
     ) -> Result<UserToken, Error> {
         // Get security from endpoint url
@@ -382,7 +383,7 @@ impl ServerInfo {
                         endpoint,
                         &token,
                         &request.user_token_signature,
-                        server_certificate,
+                        signature_context,
                         server_nonce,
                     )
                     .await
@@ -507,7 +508,7 @@ impl ServerInfo {
         endpoint: &ServerEndpoint,
         token: &X509IdentityToken,
         user_token_signature: &SignatureData,
-        server_certificate: &Option<X509>,
+        signature_context: &SessionSignatureContext,
         server_nonce: &ByteString,
     ) -> Result<UserToken, Error> {
         if !self.authenticator.supports_x509(endpoint) {
@@ -523,8 +524,8 @@ impl ServerInfo {
                 "Token doesn't possess the correct policy id",
             ))
         } else {
-            match server_certificate {
-                Some(ref server_certificate) => {
+            match signature_context.server_certificate {
+                Some(_) => {
                     // Find the security policy used for verifying tokens
                     let user_identity_tokens = self.authenticator.user_token_policies(endpoint);
                     let security_policy = user_identity_tokens
@@ -547,7 +548,7 @@ impl ServerInfo {
                                 token,
                                 user_token_signature,
                                 security_policy,
-                                server_certificate,
+                                signature_context,
                                 server_nonce.as_ref(),
                             )
                         }

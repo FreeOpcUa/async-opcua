@@ -32,6 +32,7 @@ pub(crate) struct RsaDhPolicy<T> {
 /// The tag takes the place of the signature in a message chunk. In `Sign` mode the whole
 /// chunk is associated data and the plain text is empty, so only the tag is produced.
 pub(crate) trait AeadAlgorithm {
+    #[allow(unused)]
     const URI: &'static str;
     /// Size of the authentication tag, in bytes.
     const TAG_SIZE: usize;

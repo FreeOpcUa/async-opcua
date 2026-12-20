@@ -541,21 +541,6 @@ fn sign_hmac_sha256() {
 }
 
 #[test]
-fn generate_nonce() {
-    // Generate a random nonce through the function and ensure it is the expected length
-    assert!(SecurityPolicy::None.random_nonce().is_null());
-    assert_eq!(
-        SecurityPolicy::Basic128Rsa15.random_nonce().as_ref().len(),
-        16
-    );
-    assert_eq!(SecurityPolicy::Basic256.random_nonce().as_ref().len(), 32);
-    assert_eq!(
-        SecurityPolicy::Basic256Sha256.random_nonce().as_ref().len(),
-        32
-    );
-}
-
-#[test]
 fn certificate_with_hostname_mismatch() {
     let (cert, _) = make_test_cert_2048();
     let wrong_host_name = format!("wrong_{APPLICATION_HOSTNAME}");

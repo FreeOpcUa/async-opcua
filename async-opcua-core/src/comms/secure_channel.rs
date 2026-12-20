@@ -1076,15 +1076,8 @@ impl SecureChannel {
 
     // Panic code which requires a policy
     fn expect_supported_security_policy(&self) {
-        match self.security_policy {
-            SecurityPolicy::Basic128Rsa15
-            | SecurityPolicy::Basic256
-            | SecurityPolicy::Basic256Sha256
-            | SecurityPolicy::Aes128Sha256RsaOaep
-            | SecurityPolicy::Aes256Sha256RsaPss => {}
-            _ => {
-                panic!("Unsupported security policy");
-            }
+        if !self.security_policy.is_supported() {
+            panic!("Unsupported security policy");
         }
     }
 

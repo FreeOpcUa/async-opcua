@@ -581,7 +581,6 @@ pub(crate) async fn activate_session(
     let security_policy = channel.security_policy();
     let security_mode = channel.security_mode();
     let secure_channel_id = channel.secure_channel_id();
-    let server_nonce = security_policy.random_nonce();
     let (endpoint_url, session_nonce, server_cert, server_pkey, session_lck, info) = {
         let mgr = trace_read_lock!(mgr_lck);
         let Some(session_lck) = mgr.find_by_token(&request.request_header.authentication_token)
@@ -626,6 +625,14 @@ pub(crate) async fn activate_session(
             session_lck,
             mgr.info.clone(),
         )
+    };
+
+    // The session nonce is independent of the secure channel nonce, which may be a much
+    // larger Diffie-Hellman public key. Use the same length as in CreateSession.
+    let server_nonce = if security_policy == SecurityPolicy::None {
+        ByteString::null()
+    } else {
+        random::byte_string(info.config.session_nonce_length)
     };
 
     let user_token = info

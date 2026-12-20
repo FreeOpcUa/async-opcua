@@ -10,7 +10,6 @@ use std::{
     fmt,
     io::{Read, Write},
     str::FromStr,
-    sync::LazyLock,
 };
 
 use crate::{
@@ -450,84 +449,85 @@ impl From<NodeId> for ExpandedNodeId {
 
 impl fmt::Display for ExpandedNodeId {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        // Formatted depending on the namespace uri being empty or not.
-        if self.namespace_uri.is_empty() {
-            // svr=<serverindex>;ns=<namespaceindex>;<type>=<value>
-            write!(f, "svr={};{}", self.server_index, self.node_id)
-        } else {
-            // The % and ; chars have to be escaped out in the uri
-            let namespace_uri = String::from(self.namespace_uri.as_ref())
-                .replace('%', "%25")
-                .replace(';', "%3b");
-            // svr=<serverindex>;nsu=<uri>;<type>=<value>
-            write!(
-                f,
-                "svr={};nsu={};{}",
-                self.server_index, namespace_uri, self.node_id.identifier
-            )
+        if self.server_index != 0 {
+            write!(f, "svr={};", self.server_index)?;
         }
+
+        if !self.namespace_uri.is_empty()
+            && self.namespace_uri.as_ref() != "http://opcfoundation.org/UA/"
+        {
+            let nsu = self
+                .namespace_uri
+                .as_ref()
+                .replace('%', "%25")
+                .replace(';', "%3B");
+            write!(f, "nsu={};{}", nsu, self.node_id.identifier)?;
+        } else {
+            write!(f, "{}", self.node_id)?;
+        }
+
+        Ok(())
     }
 }
 
 impl FromStr for ExpandedNodeId {
     type Err = StatusCode;
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        use regex::Regex;
-
-        // Parses a node from a string using the format specified in 5.3.1.11 part 6
+        // Parses a node from a string using the format specified in 5.1.12 part 6
         //
-        // svr=<serverindex>;ns=<namespaceindex>;<type>=<value>
-        // or
-        // svr=<serverindex>;nsu=<uri>;<type>=<value>
+        // <expanded-node-id>   = <node-id>
+        // <expanded-node-id>   =/ <server-index> ";" <node-id>
+        // <server-index>       = "svr=" *DIGIT
+        // <node-id>            = <identifier>
+        // <node-id>	        =/ <namespace-index> ";" <identifier>
+        // <node-id>	        =/ <namespace-uri> ";" <identifier>
+        // <namespace-index>    = "ns=" 1*DIGIT
+        // <namespace-uri>      = "nsu=" ENCODEDURI
 
-        static RE: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(
-                r"^svr=(?P<svr>[0-9]+);(ns=(?P<ns>[0-9]+)|nsu=(?P<nsu>[^;]+));(?P<t>[isgb]=.+)$",
-            )
-            .unwrap()
-        });
-
-        let captures = RE.captures(s).ok_or(StatusCode::BadNodeIdInvalid)?;
-
-        // Server index
-        let server_index = captures
-            .name("svr")
-            .ok_or(StatusCode::BadNodeIdInvalid)
-            .and_then(|server_index| {
-                server_index
-                    .as_str()
+        let (server_index, s) = match s.strip_prefix("svr=") {
+            Some(s) => {
+                let (si, s) = s.split_once(';').ok_or(StatusCode::BadNodeIdInvalid)?;
+                let si = si
                     .parse::<u32>()
-                    .map_err(|_| StatusCode::BadNodeIdInvalid)
-            })?;
-
-        // Check for namespace uri
-        let namespace_uri = if let Some(nsu) = captures.name("nsu") {
-            // The % and ; chars need to be unescaped
-            let nsu = String::from(nsu.as_str())
-                .replace("%3b", ";")
-                .replace("%25", "%");
-            UAString::from(nsu)
-        } else {
-            UAString::null()
+                    .map_err(|_| StatusCode::BadNodeIdInvalid)?;
+                (si, s)
+            }
+            None => (0, s),
         };
 
-        let namespace = if let Some(ns) = captures.name("ns") {
-            ns.as_str()
-                .parse::<u16>()
-                .map_err(|_| StatusCode::BadNodeIdInvalid)?
-        } else {
-            0
+        // Either ns, nsu or none. Both are not allowed.
+
+        let (namespace_uri, s) = match s.strip_prefix("nsu=") {
+            Some(s) => {
+                let (nsu, s) = s.split_once(';').ok_or(StatusCode::BadNodeIdInvalid)?;
+                // We do not check that the URI is valid according to rfc3986, but we reject empty strings.
+                if nsu.is_empty() {
+                    return Err(StatusCode::BadNodeIdInvalid);
+                }
+                let nsu = nsu
+                    .replace("%3b", ";")
+                    .replace("%3B", ";")
+                    .replace("%25", "%")
+                    .into();
+                (nsu, s)
+            }
+            None => (UAString::null(), s),
         };
 
-        // Type identifier
-        let t = captures.name("t").unwrap();
-        Identifier::from_str(t.as_str())
-            .map(|t| ExpandedNodeId {
-                server_index,
-                namespace_uri,
-                node_id: NodeId::new(namespace, t),
-            })
-            .map_err(|_| StatusCode::BadNodeIdInvalid)
+        let node_id = if namespace_uri.is_null() {
+            s.parse::<NodeId>()?
+        } else {
+            let identifier = s
+                .parse::<Identifier>()
+                .map_err(|_| StatusCode::BadNodeIdInvalid)?;
+            NodeId::new(0, identifier)
+        };
+
+        Ok(ExpandedNodeId {
+            server_index,
+            namespace_uri,
+            node_id,
+        })
     }
 }
 

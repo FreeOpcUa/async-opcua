@@ -66,7 +66,16 @@ impl FromStr for Identifier {
     type Err = ();
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s.len() < 2 {
+        // Parses an identifier from a string using the format specified in 5.1.12 part 6
+        //
+        // <identifier> = <numericid> / <stringid> / <guidid> / <opaqueid>
+        // <numericid>  = "i=" *DIGIT
+        // <stringid>   = "s=" *(UNICODE)
+        // <guidid>     = "g=" 8HEXDIG 3("-" 4HEXDIG) "-" 12HEXDIG
+        // <opaqueid>   = "b=" BASE64
+
+        if s.len() < 3 {
+            // "s=" and "b=" are invalid
             Err(())
         } else {
             let k = &s[..2];

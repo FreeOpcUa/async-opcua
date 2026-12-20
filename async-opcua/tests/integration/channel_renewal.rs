@@ -150,3 +150,45 @@ async fn dropping_a_request_during_token_renewal_keeps_the_channel() {
     );
     let _ = session.disconnect().await;
 }
+
+/// Token lifetimes are capped at 24 hours on both sides. A server may grant up to 2^32 ms,
+/// and the client used to compute its renewal time as `lifetime * 3` in a `u32`, which
+/// overflows above about 16.5 days: a debug build panicked on the first request.
+#[tokio::test]
+async fn maximum_token_lifetime_is_capped() {
+    let test_id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let server = test_server().max_secure_channel_token_lifetime_ms(u32::MAX);
+    let client = default_client(test_id, true).channel_lifetime(u32::MAX);
+    let mut tester = Tester::new_custom_client(server, client).await;
+    let (session, event_loop) = tester
+        .connect(
+            SecurityPolicy::Basic256Sha256,
+            MessageSecurityMode::SignAndEncrypt,
+            IdentityToken::Anonymous,
+        )
+        .await
+        .unwrap();
+    let running = event_loop.spawn();
+    assert!(session.wait_for_connection().await);
+
+    let node = read_value_id(
+        AttributeId::Value,
+        VariableId::Server_ServerStatus_CurrentTime,
+    );
+    session
+        .read(
+            std::slice::from_ref(&node),
+            TimestampsToReturn::Neither,
+            0.0,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        session.channel().token_lifetime(),
+        opcua::core::comms::secure_channel::MAX_TOKEN_LIFETIME_MS
+    );
+
+    assert!(!running.is_finished());
+    let _ = session.disconnect().await;
+}

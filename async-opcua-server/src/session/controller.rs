@@ -10,7 +10,7 @@ use tracing::{debug, debug_span, error, trace, warn};
 
 use opcua_core::{
     comms::{
-        secure_channel::SecureChannel,
+        secure_channel::{SecureChannel, MAX_TOKEN_LIFETIME_MS},
         security_header::{AsymmetricSecurityHeader, SecurityHeader},
         tcp_types::ErrorMessage,
         url::hostname_from_url,
@@ -822,7 +822,8 @@ impl SessionController {
             .info
             .config
             .max_secure_channel_token_lifetime_ms
-            .min(request.requested_lifetime);
+            .min(request.requested_lifetime)
+            .min(MAX_TOKEN_LIFETIME_MS);
         let security_token = ChannelSecurityToken {
             channel_id: self.channel.secure_channel_id(),
             token_id: self.channel.token_id(),

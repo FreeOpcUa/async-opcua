@@ -242,6 +242,8 @@ impl ClientBuilder {
     /// Requested secure channel token lifetime, in milliseconds.
     /// The channel will be renewed once 3/4 of the
     /// lifetime has elapsed. Setting this too low is likely to cause issues.
+    /// The server may revise it, and lifetimes longer than 24 hours are treated as
+    /// 24 hours (`MAX_TOKEN_LIFETIME_MS`).
     pub fn channel_lifetime(mut self, channel_lifetime: u32) -> Self {
         self.config.channel_lifetime = channel_lifetime;
         self

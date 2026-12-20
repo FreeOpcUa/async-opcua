@@ -134,6 +134,13 @@ impl AsyncSecureChannel {
         secure_channel.security_policy()
     }
 
+    /// Get the lifetime of the current security token in milliseconds, as revised by the
+    /// server and capped at 24 hours. The token is renewed once 3/4 of it has passed.
+    pub fn token_lifetime(&self) -> u32 {
+        let secure_channel = trace_read_lock!(self.secure_channel);
+        secure_channel.token_lifetime()
+    }
+
     /// Get the target endpoint of the secure channel.
     pub fn endpoint_info(&self) -> &EndpointInfo {
         &self.endpoint_info

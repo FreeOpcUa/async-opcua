@@ -1,12 +1,12 @@
 use opcua_types::{Error, StatusCode};
 
-use crate::{hash, AesKey, SHA1_SIZE, SHA256_SIZE};
+use crate::{hash, SymmetricKey, SHA1_SIZE, SHA256_SIZE};
 
 #[derive(Debug, Clone)]
-/// Derived keys used for AES encryption
-pub struct AesDerivedKeys {
+/// Derived keys used for symmetric encryption
+pub struct SymmetricKeys {
     pub(crate) signing_key: Vec<u8>,
-    pub(crate) encryption_key: AesKey,
+    pub(crate) encryption_key: SymmetricKey,
     pub(crate) initialization_vector: Vec<u8>,
 }
 
@@ -60,10 +60,10 @@ pub(crate) trait AesSymmetricEncryptionAlgorithm {
     const IV_LENGTH: usize = Self::BLOCK_SIZE;
 
     /// Encrypt the data in `src` using `key`, writing the result to `dst`.
-    fn encrypt(key: &AesKey, src: &[u8], iv: &[u8], dst: &mut [u8]) -> Result<usize, Error>;
+    fn encrypt(key: &SymmetricKey, src: &[u8], iv: &[u8], dst: &mut [u8]) -> Result<usize, Error>;
 
     /// Decrypt the data in `src` using `key`, writing the result to `dst`.
-    fn decrypt(key: &AesKey, src: &[u8], iv: &[u8], dst: &mut [u8]) -> Result<usize, Error>;
+    fn decrypt(key: &SymmetricKey, src: &[u8], iv: &[u8], dst: &mut [u8]) -> Result<usize, Error>;
 
     fn validate_args(src: &[u8], iv: &[u8], dst: &[u8]) -> Result<(), Error> {
         if dst.len() < src.len() + Self::BLOCK_SIZE {
@@ -108,11 +108,11 @@ impl AesSymmetricEncryptionAlgorithm for Aes128Cbc {
     const KEY_LENGTH: usize = 16;
     const BLOCK_SIZE: usize = 16;
 
-    fn encrypt(key: &AesKey, src: &[u8], iv: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
+    fn encrypt(key: &SymmetricKey, src: &[u8], iv: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
         key.encrypt_aes128_cbc(src, iv, dst)
     }
 
-    fn decrypt(key: &AesKey, src: &[u8], iv: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
+    fn decrypt(key: &SymmetricKey, src: &[u8], iv: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
         key.decrypt_aes128_cbc(src, iv, dst)
     }
 }
@@ -124,11 +124,11 @@ impl AesSymmetricEncryptionAlgorithm for Aes256Cbc {
     const KEY_LENGTH: usize = 32;
     const BLOCK_SIZE: usize = 16;
 
-    fn encrypt(key: &AesKey, src: &[u8], iv: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
+    fn encrypt(key: &SymmetricKey, src: &[u8], iv: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
         key.encrypt_aes256_cbc(src, iv, dst)
     }
 
-    fn decrypt(key: &AesKey, src: &[u8], iv: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
+    fn decrypt(key: &SymmetricKey, src: &[u8], iv: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
         key.decrypt_aes256_cbc(src, iv, dst)
     }
 }

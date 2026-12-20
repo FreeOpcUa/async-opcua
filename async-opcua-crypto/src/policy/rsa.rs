@@ -13,8 +13,8 @@ use crate::{
         minimum_padding, SecurityPolicyImpl,
     },
     symmetric::{calculate_cipher_text_size, key_exchange::RsaEncryptedKeyExchange},
-    AesDerivedKeys, DecryptionState, EncryptionState, KeySize, PaddingInfo, PrivateKey, PublicKey,
-    SecureChannelRole,
+    DecryptionState, EncryptionState, KeySize, PaddingInfo, PrivateKey, PublicKey,
+    SecureChannelRole, SymmetricKeys,
 };
 
 pub(crate) struct RsaPolicy<T> {
@@ -168,7 +168,7 @@ impl RsaAsymmetricEncryptionAlgorithm for OaepSha256 {
 }
 
 impl<T: RsaSecurityPolicy> RsaPolicy<T> {
-    fn verify_hmac(keys: &AesDerivedKeys, data: &[u8], signature: &[u8]) -> Result<(), Error> {
+    fn verify_hmac(keys: &SymmetricKeys, data: &[u8], signature: &[u8]) -> Result<(), Error> {
         if T::SymmetricSignature::verify_signature(&keys.signing_key, data, signature) {
             Ok(())
         } else {
@@ -309,7 +309,7 @@ impl<T: RsaSecurityPolicy + 'static> SecurityPolicyImpl for RsaPolicy<T> {
     }
 
     fn symmetric_decrypt_and_verify(
-        keys: &AesDerivedKeys,
+        keys: &SymmetricKeys,
         state: &mut DecryptionState<'_>,
     ) -> Result<(), Error> {
         let (src, dst) = state.buffers_for_decryption();
@@ -332,7 +332,7 @@ impl<T: RsaSecurityPolicy + 'static> SecurityPolicyImpl for RsaPolicy<T> {
     }
 
     fn symmetric_sign_and_encrypt(
-        keys: &AesDerivedKeys,
+        keys: &SymmetricKeys,
         state: &mut EncryptionState<'_>,
     ) -> Result<usize, Error> {
         Self::symmetric_sign(keys, state)?;
@@ -347,13 +347,13 @@ impl<T: RsaSecurityPolicy + 'static> SecurityPolicyImpl for RsaPolicy<T> {
         )
     }
 
-    fn symmetric_sign(keys: &AesDerivedKeys, state: &mut EncryptionState<'_>) -> Result<(), Error> {
+    fn symmetric_sign(keys: &SymmetricKeys, state: &mut EncryptionState<'_>) -> Result<(), Error> {
         let (src, dst) = state.buffers_for_signing();
         T::SymmetricSignature::sign(&keys.signing_key, src, dst)
     }
 
     fn symmetric_verify(
-        keys: &AesDerivedKeys,
+        keys: &SymmetricKeys,
         state: &mut DecryptionState<'_>,
     ) -> Result<(), Error> {
         state.copy_unencrypted();
@@ -522,8 +522,8 @@ impl RsaSecurityPolicy for Basic256 {
 #[cfg(test)]
 mod tests {
     use crate::{
-        random, AesDerivedKeys, AesKey, ChunkContext, DecryptionState, EncryptionState,
-        SecurityPolicy, MESSAGE_SIZE_OFFSET,
+        random, ChunkContext, DecryptionState, EncryptionState, SecurityPolicy, SymmetricKey,
+        SymmetricKeys, MESSAGE_SIZE_OFFSET,
     };
 
     /// CBC policies don't use the chunk context.
@@ -542,9 +542,9 @@ mod tests {
         let mut iv = [0u8; 16];
         random::bytes(&mut iv);
 
-        let aes_key = AesKey::new(raw_key.to_vec());
+        let aes_key = SymmetricKey::new(raw_key.to_vec());
 
-        let keys = AesDerivedKeys {
+        let keys = SymmetricKeys {
             signing_key: [0u8; 16].to_vec(),
             encryption_key: aes_key,
             initialization_vector: iv.to_vec(),

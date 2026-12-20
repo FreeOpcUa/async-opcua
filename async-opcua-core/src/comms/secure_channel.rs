@@ -10,8 +10,8 @@ use chrono::Duration;
 use tracing::{error, trace};
 
 use opcua_crypto::{
-    AesDerivedKeys, CertificateStore, ChunkContext, DecryptionState, EncryptionState, KeyExchange,
-    KeySize, PaddingInfo, PrivateKey, PublicKey, SecureChannelRole, SecurityPolicy, X509,
+    CertificateStore, ChunkContext, DecryptionState, EncryptionState, KeyExchange, KeySize,
+    PaddingInfo, PrivateKey, PublicKey, SecureChannelRole, SecurityPolicy, SymmetricKeys, X509,
 };
 use opcua_types::{
     status_code::StatusCode, ByteString, ChannelSecurityToken, ContextOwned, DateTime,
@@ -26,7 +26,7 @@ use super::{
 
 #[derive(Debug)]
 struct RemoteKeys {
-    keys: AesDerivedKeys,
+    keys: SymmetricKeys,
     expires_at: DateTime,
 }
 
@@ -81,7 +81,7 @@ pub struct SecureChannel {
     /// [Part 4, 5.5.2](https://reference.opcfoundation.org/Core/Part4/v105/docs/5.5.2)
     remote_keys: HashMap<u32, RemoteKeys>,
     /// Server (i.e. our end's set of keys) Symmetric Signing Key, Decrypt Key, IV
-    local_keys: Option<AesDerivedKeys>,
+    local_keys: Option<SymmetricKeys>,
     /// Decoding options
     encoding_context: Arc<RwLock<ContextOwned>>,
 }
@@ -952,11 +952,11 @@ impl SecureChannel {
         }
     }
 
-    fn local_keys(&self) -> &AesDerivedKeys {
+    fn local_keys(&self) -> &SymmetricKeys {
         self.local_keys.as_ref().unwrap()
     }
 
-    fn insert_remote_keys(&mut self, keys: AesDerivedKeys) {
+    fn insert_remote_keys(&mut self, keys: SymmetricKeys) {
         // First remove any expired keys.
         self.remote_keys
             .retain(|_, v| DateTime::now() < v.expires_at);
@@ -975,7 +975,7 @@ impl SecureChannel {
         );
     }
 
-    fn get_remote_keys(&self, token_id: u32) -> Option<&AesDerivedKeys> {
+    fn get_remote_keys(&self, token_id: u32) -> Option<&SymmetricKeys> {
         self.remote_keys.get(&token_id).map(|k| &k.keys)
     }
 

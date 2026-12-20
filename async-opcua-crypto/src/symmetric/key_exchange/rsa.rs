@@ -5,7 +5,7 @@ use crate::{
         aes::AesSymmetricEncryptionAlgorithm,
         rsa::{RsaAsymmetricSignatureAlgorithm, RsaSecurityPolicy},
     },
-    random, AesDerivedKeys, AesKey,
+    random, SymmetricKey, SymmetricKeys,
 };
 
 pub(crate) struct RsaEncryptedKeyExchange<T: RsaSecurityPolicy> {
@@ -23,15 +23,15 @@ impl<T: RsaSecurityPolicy> RsaEncryptedKeyExchange<T> {
         }
     }
 
-    fn derive_channel_keys(&self, secret: &[u8], seed: &[u8]) -> AesDerivedKeys {
+    fn derive_channel_keys(&self, secret: &[u8], seed: &[u8]) -> SymmetricKeys {
         let required_length = T::DERIVED_SIGNATURE_KEY_LENGTH
             + T::SymmetricEncryption::KEY_LENGTH
             + T::SymmetricEncryption::IV_LENGTH;
 
         let data = T::AsymmetricSignature::prf(secret, seed, required_length);
-        AesDerivedKeys {
+        SymmetricKeys {
             signing_key: data[0..T::DERIVED_SIGNATURE_KEY_LENGTH].to_vec(),
-            encryption_key: AesKey::new(
+            encryption_key: SymmetricKey::new(
                 data[T::DERIVED_SIGNATURE_KEY_LENGTH
                     ..(T::DERIVED_SIGNATURE_KEY_LENGTH + T::SymmetricEncryption::KEY_LENGTH)]
                     .to_vec(),
@@ -65,8 +65,8 @@ impl<T: RsaSecurityPolicy + 'static> super::KeyExchange for RsaEncryptedKeyExcha
 #[cfg(test)]
 mod tests {
     use crate::{
-        policy::rsa::Basic128Rsa15, symmetric::key_exchange::RsaEncryptedKeyExchange,
-        AesDerivedKeys, KeyExchange, SecureChannelRole, SecurityPolicy,
+        policy::rsa::Basic128Rsa15, symmetric::key_exchange::RsaEncryptedKeyExchange, KeyExchange,
+        SecureChannelRole, SecurityPolicy, SymmetricKeys,
     };
 
     #[test]
@@ -78,7 +78,7 @@ mod tests {
             0x3c, 0x3d, 0x3e, 0x3f,
         ];
 
-        fn make_secure_channel_keys(policy: SecurityPolicy, remote_nonce: &[u8]) -> AesDerivedKeys {
+        fn make_secure_channel_keys(policy: SecurityPolicy, remote_nonce: &[u8]) -> SymmetricKeys {
             let exchange = policy.begin_key_exchange(SecureChannelRole::Client);
             exchange.derive_keypair(remote_nonce).unwrap().local
         }

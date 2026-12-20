@@ -3,7 +3,7 @@ use crate::{
         rsadh::{AeadAlgorithm, Aes128Gcm, RsaDhAesGcm, RsaDhPolicy},
         SecurityPolicyImpl,
     },
-    AesDerivedKeys, AesKey, ChunkContext, DecryptionState, EncryptionState, KeySize,
+    ChunkContext, DecryptionState, EncryptionState, KeySize, SymmetricKey, SymmetricKeys,
     MESSAGE_SIZE_OFFSET,
 };
 
@@ -21,10 +21,10 @@ fn from_hex(hex: &str) -> Vec<u8> {
         .collect()
 }
 
-fn keys() -> AesDerivedKeys {
-    AesDerivedKeys {
+fn keys() -> SymmetricKeys {
+    SymmetricKeys {
         signing_key: Vec::new(),
-        encryption_key: AesKey::new((1..=16).collect()),
+        encryption_key: SymmetricKey::new((1..=16).collect()),
         initialization_vector: (100..112).collect(),
     }
 }

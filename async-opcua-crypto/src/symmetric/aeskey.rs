@@ -26,14 +26,14 @@ type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
 type EncryptResult = Result<usize, Error>;
 
 #[derive(Debug, Clone)]
-/// Wrapper around an AES key.
-pub struct AesKey {
+/// Wrapper around a symmetric encryption key.
+pub struct SymmetricKey {
     value: Vec<u8>,
 }
-impl AesKey {
+impl SymmetricKey {
     /// Create a new AES key with the given security policy and raw value.
-    pub fn new(value: Vec<u8>) -> AesKey {
-        AesKey { value }
+    pub fn new(value: Vec<u8>) -> SymmetricKey {
+        SymmetricKey { value }
     }
 
     /// Get the raw value of this AES key.
@@ -119,7 +119,7 @@ mod tests {
     #[test]
     fn test_aeskey_cross_thread() {
         let v: [u8; 5] = [1, 2, 3, 4, 5];
-        let k = AesKey::new(v.to_vec());
+        let k = SymmetricKey::new(v.to_vec());
         let child = thread::spawn(move || {
             println!("k={k:?}");
         });

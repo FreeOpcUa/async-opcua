@@ -13,7 +13,7 @@ use opcua_types::{
 };
 use tracing::{error, trace};
 
-pub use crate::symmetric::{AesKey, KeySize, PKey, PrivateKey, PublicKey};
+pub use crate::symmetric::{KeySize, PKey, PrivateKey, PublicKey, SymmetricKey};
 pub use crate::x509::{X509Data, X509Error, X509};
 pub use certificate_store::{
     ApplicationCertificateKind, CertificatePath, CertificateStore, CertificateStoreConfig,
@@ -21,7 +21,7 @@ pub use certificate_store::{
 pub use certificate_validator::{
     CertificateUsage, CertificateValidationContext, CertificateValidator,
 };
-pub use policy::{AesDerivedKeys, PaddingInfo, SecureChannelRole};
+pub use policy::{PaddingInfo, SecureChannelRole, SymmetricKeys};
 pub use security_policy::SecurityPolicy;
 pub use state::{ChunkContext, DecryptionState, EncryptionState, MESSAGE_SIZE_OFFSET};
 pub use symmetric::key_exchange::{KeyExchange, SymmetricKeyPair};

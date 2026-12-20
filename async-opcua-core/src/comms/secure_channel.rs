@@ -17,7 +17,7 @@ use opcua_types::{
     status_code::StatusCode, ByteString, ChannelSecurityToken, ContextOwned, DateTime,
     DecodingOptions, Error, MessageSecurityMode, NamespaceMap, SimpleBinaryDecodable,
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 use super::{
     message_chunk::{MessageChunk, MessageChunkHeader, MessageChunkType},
@@ -38,6 +38,19 @@ struct RemoteKeys {
 /// A server may grant a token lifetime of up to 2^32 ms, around 49 days, so a client
 /// renews after 3/4 of this at the latest, whatever the server says.
 pub const MAX_TOKEN_LIFETIME_MS: u32 = 24 * 60 * 60 * 1000;
+
+/// The secure channel enhancements bind the channel to its first OpenSecureChannel
+/// exchange: the response's signature also covers the request's signature, and the
+/// response's signature is the channel thumbprint, which the session handshake signs.
+/// Renewals sign as before.
+#[derive(Debug, Default)]
+struct ChannelBinding {
+    /// The signature of the first OpenSecureChannel request, from when it is sent (client)
+    /// or received (server), until the response.
+    request_signature: Option<Vec<u8>>,
+    /// The signature of the first OpenSecureChannel response.
+    thumbprint: Option<Vec<u8>>,
+}
 
 /// Holds all of the security information related to this session
 pub struct SecureChannel {
@@ -70,6 +83,9 @@ pub struct SecureChannel {
     /// It is initiated by the client, and completed when both sides
     /// have exchanged nonces.
     key_exchange_state: Option<Box<dyn KeyExchange>>,
+    /// Set while sending and receiving OpenSecureChannel messages, which happens under a
+    /// shared reference.
+    channel_binding: Mutex<ChannelBinding>,
 
     /// Client (i.e. other end's set of keys) Symmetric Signing Key, Encrypt Key, IV
     ///
@@ -113,6 +129,7 @@ impl SecureChannel {
             encoding_context: Default::default(),
             remote_keys: HashMap::new(),
             key_exchange_state: None,
+            channel_binding: Mutex::new(ChannelBinding::default()),
         }
     }
 
@@ -155,6 +172,7 @@ impl SecureChannel {
             encoding_context,
             remote_keys: HashMap::new(),
             key_exchange_state: None,
+            channel_binding: Mutex::new(ChannelBinding::default()),
         }
     }
 
@@ -215,6 +233,7 @@ impl SecureChannel {
 
     /// Clear the configured security token.
     pub fn clear_security_token(&mut self) {
+        *self.channel_binding.get_mut() = ChannelBinding::default();
         self.secure_channel_id = 0;
         self.token_id = 0;
         self.token_created_at = DateTime::now();
@@ -229,6 +248,13 @@ impl SecureChannel {
         // as that is server time, and we want to renew based on _client_ time.
         self.token_created_at = DateTime::now();
         self.token_lifetime = channel_token.revised_lifetime.min(MAX_TOKEN_LIFETIME_MS);
+    }
+
+    /// The channel thumbprint from the secure channel enhancements: the signature of the
+    /// first OpenSecureChannel response. `None` if the policy does not use the
+    /// enhancements, or the channel is not open yet.
+    pub fn channel_thumbprint(&self) -> Option<Vec<u8>> {
+        self.channel_binding.lock().thumbprint.clone()
     }
 
     /// Set the ID of the secure channel, this is chosen by the server.
@@ -607,7 +633,37 @@ impl SecureChannel {
                     Self::ASYMMETRIC_CONTEXT,
                 )?;
                 Self::log_crypto_data("Chunk after padding", state.data());
-                self.asymmetric_sign_and_encrypt(&mut state, own_private_key, &remote_public_key)?
+
+                // OPC-UA Part 4 6.1, when secure channel ehancements are enabled,
+                // use channel bound signatures.
+                let mut binding = self.channel_binding.lock();
+                let binds = self.security_policy.secure_channel_enhancements()
+                    && binding.thumbprint.is_none();
+                if binds && self.role == SecureChannelRole::Server {
+                    let Some(request_signature) = &binding.request_signature else {
+                        error!("Sending an OpenSecureChannel response without a request");
+                        return Err(StatusCode::BadInvalidState);
+                    };
+                    state.set_signed_suffix(request_signature);
+                }
+
+                let size = self.asymmetric_sign_and_encrypt(
+                    &mut state,
+                    own_private_key,
+                    &remote_public_key,
+                )?;
+
+                if binds {
+                    let signature = state.signature().to_vec();
+                    match self.role {
+                        SecureChannelRole::Client => binding.request_signature = Some(signature),
+                        SecureChannelRole::Server => {
+                            binding.request_signature = None;
+                            binding.thumbprint = Some(signature);
+                        }
+                    }
+                }
+                size
             } else {
                 // Symmetric encrypt and sign
                 let SecurityHeader::Symmetric(security_header) = &chunk_info.security_header else {
@@ -740,6 +796,21 @@ impl SecureChannel {
             sender_certificate_len
         );
         let sender_certificate = X509::from_byte_string(&security_header.sender_certificate)?;
+
+        // Part 6, 6.7.4: the client shall close the channel if the response is not signed with
+        // the certificate of the server it opened the channel to. Without this, a policy whose
+        // request is not encrypted, like RSA-DH, would complete its key exchange with anyone.
+        // The sender certificate may be followed by its chain, so compare the leaf certificates.
+        if self.role == SecureChannelRole::Client {
+            let expected = self.remote_cert.as_ref().map(|c| c.as_byte_string());
+            if expected.as_ref() != Some(&sender_certificate.as_byte_string()) {
+                return Err(Error::new(
+                    StatusCode::BadCertificateInvalid,
+                    "OpenSecureChannel response is not signed by the server certificate \
+                     the channel was opened to",
+                ));
+            }
+        }
 
         let verification_key = sender_certificate.public_key()?;
         let receiver_thumbprint = security_header.receiver_certificate_thumbprint;
@@ -914,7 +985,31 @@ impl SecureChannel {
             verification_key.size(),
             Self::ASYMMETRIC_CONTEXT,
         )?;
+
+        let mut binding = self.channel_binding.lock();
+        let binds = security_policy.secure_channel_enhancements() && binding.thumbprint.is_none();
+        if binds && self.role == SecureChannelRole::Client {
+            let Some(request_signature) = &binding.request_signature else {
+                return Err(Error::new(
+                    StatusCode::BadUnexpectedError,
+                    "Received an OpenSecureChannel response without a request",
+                ));
+            };
+            state.set_signed_suffix(request_signature);
+        }
+
         security_policy.asymmetric_decrypt_and_verify(private_key, verification_key, &mut state)?;
+
+        if binds {
+            let signature = state.signature()?.to_vec();
+            match self.role {
+                SecureChannelRole::Client => {
+                    binding.request_signature = None;
+                    binding.thumbprint = Some(signature);
+                }
+                SecureChannelRole::Server => binding.request_signature = Some(signature),
+            }
+        }
         state.finish()
     }
 

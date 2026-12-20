@@ -292,8 +292,8 @@ impl<T: RsaSecurityPolicy + 'static> SecurityPolicyImpl for RsaPolicy<T> {
         let decrypted_size = Self::asymmetric_decrypt(own_private_key, src, dst)?;
         state.set_decrypted_length(decrypted_size)?;
 
-        let (data, signature) = state.buffers_for_verification()?;
-        Self::asymmetric_verify_signature(remote_public_key, data, signature)?;
+        let (data, signature) = state.buffers_for_asymmetric_verification()?;
+        Self::asymmetric_verify_signature(remote_public_key, &data, signature)?;
 
         // The sender pads according to the size of the key it encrypts with, which is ours.
         match Self::asymmetric_padding_info(own_private_key.size()) {

@@ -78,6 +78,13 @@ pub(crate) trait SecurityPolicyImpl {
     /// Whether this policy uses legacy sequence numbers.
     fn uses_legacy_sequence_numbers() -> bool;
 
+    /// Whether this policy requires the secure channel enhancements, listed in its profile.
+    /// Among other things, the first OpenSecureChannel response signs the request's
+    /// signature, and the session handshake signatures are bound to the secure channel.
+    fn secure_channel_enhancements() -> bool {
+        false
+    }
+
     /// Get the plain text block size used by this policy.
     fn plain_text_block_size() -> usize;
 
@@ -108,8 +115,8 @@ pub(crate) trait SecurityPolicyImpl {
             Self::calculate_cipher_text_size(state.encrypted_data_length(), remote_public_key);
         state.set_message_size(state.header_size() + cipher_text_size)?;
 
-        let (sign_src, sign_dst) = state.buffers_for_signing();
-        Self::asymmetric_sign(own_private_key, sign_src, sign_dst)?;
+        let (sign_src, sign_dst) = state.buffers_for_asymmetric_signing();
+        Self::asymmetric_sign(own_private_key, &sign_src, sign_dst)?;
 
         let (encrypt_src, encrypt_dst) = state.buffers_for_encryption();
         let encrypted_size = Self::asymmetric_encrypt(remote_public_key, encrypt_src, encrypt_dst)?;

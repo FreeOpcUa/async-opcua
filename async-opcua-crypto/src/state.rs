@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 use opcua_types::{Error, StatusCode};
 
@@ -65,6 +65,7 @@ pub struct EncryptionState<'a> {
     encrypted_range: Range<usize>,
     signed_range: Range<usize>,
     context: ChunkContext,
+    signed_suffix: Vec<u8>,
 }
 
 impl<'a> EncryptionState<'a> {
@@ -117,6 +118,7 @@ impl<'a> EncryptionState<'a> {
             src,
             dst,
             context,
+            signed_suffix: Vec::new(),
         };
         state.set_message_size(state.src.len())?;
         Ok(state)
@@ -210,6 +212,25 @@ impl<'a> EncryptionState<'a> {
         self.src.split_at_mut(self.signed_range.end)
     }
 
+    /// Include `suffix` at the end of the data the asymmetric signature covers, without
+    /// sending it. With the secure channel enhancements, the first OpenSecureChannel
+    /// response signs the request's signature this way.
+    pub fn set_signed_suffix(&mut self, suffix: &[u8]) {
+        self.signed_suffix = suffix.to_vec();
+    }
+
+    /// The data an asymmetric signature covers, followed by the signed suffix if there is
+    /// one, and where to write the signature.
+    pub(crate) fn buffers_for_asymmetric_signing(&mut self) -> (Cow<'_, [u8]>, &mut [u8]) {
+        let (data, signature) = self.src.split_at_mut(self.signed_range.end);
+        (with_suffix(data, &self.signed_suffix), signature)
+    }
+
+    /// The signature of the chunk, once the policy has signed it.
+    pub fn signature(&self) -> &[u8] {
+        &self.src[self.signed_range.end..]
+    }
+
     /// The chunk context, for building the initialization vector.
     pub(crate) fn context(&self) -> ChunkContext {
         self.context
@@ -255,6 +276,7 @@ pub struct DecryptionState<'a> {
     /// End of the message within `dst`, set once the signature is verified and the padding
     /// is removed.
     message_end: Option<usize>,
+    signed_suffix: Vec<u8>,
 }
 
 impl<'a> DecryptionState<'a> {
@@ -289,6 +311,7 @@ impl<'a> DecryptionState<'a> {
             signature_size,
             context,
             message_end: None,
+            signed_suffix: Vec::new(),
         })
     }
 
@@ -404,6 +427,27 @@ impl<'a> DecryptionState<'a> {
         Ok(self.dst.split_at(signature_start))
     }
 
+    /// Expect `suffix` at the end of the data the asymmetric signature covers, though it
+    /// was not sent, see [`EncryptionState::set_signed_suffix`].
+    pub fn set_signed_suffix(&mut self, suffix: &[u8]) {
+        self.signed_suffix = suffix.to_vec();
+    }
+
+    /// The data an asymmetric signature covers, followed by the signed suffix if there is
+    /// one, and the signature.
+    pub(crate) fn buffers_for_asymmetric_verification(
+        &self,
+    ) -> Result<(Cow<'_, [u8]>, &[u8]), Error> {
+        let (data, signature) = self.buffers_for_verification()?;
+        Ok((with_suffix(data, &self.signed_suffix), signature))
+    }
+
+    /// The signature of the chunk, once it is decrypted. Only meaningful once
+    /// it is verified.
+    pub fn signature(&self) -> Result<&[u8], Error> {
+        Ok(self.buffers_for_verification()?.1)
+    }
+
     fn signature_start(&self) -> Result<usize, Error> {
         self.dst
             .len()
@@ -505,6 +549,18 @@ pub(crate) struct AeadDecryptionBuffers<'a> {
 
 /// Room for an extra block when decrypting, which some algorithms need.
 const MAX_BLOCK_SLACK: usize = 16;
+
+/// `data` followed by `suffix`, copied only if there is a suffix.
+fn with_suffix<'b>(data: &'b [u8], suffix: &[u8]) -> Cow<'b, [u8]> {
+    if suffix.is_empty() {
+        Cow::Borrowed(data)
+    } else {
+        let mut signed = Vec::with_capacity(data.len() + suffix.len());
+        signed.extend_from_slice(data);
+        signed.extend_from_slice(suffix);
+        Cow::Owned(signed)
+    }
+}
 
 #[cfg(test)]
 mod tests {

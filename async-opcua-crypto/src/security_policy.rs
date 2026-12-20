@@ -216,6 +216,13 @@ impl SecurityPolicy {
         call_with_policy!(self, |T| { T::uses_legacy_sequence_numbers() })
     }
 
+    /// Returns whether the security policy requires the secure channel enhancements.
+    /// Among other things, the first OpenSecureChannel response signs the request's
+    /// signature, and the session handshake signatures are bound to the secure channel.
+    pub fn secure_channel_enhancements(&self) -> bool {
+        call_with_policy!(self, |T| { T::secure_channel_enhancements() })
+    }
+
     /// Begin a key exchange.
     /// The returned exchange object will provide a local nonce that should
     /// be sent to the other party in the secure channel negotiation.

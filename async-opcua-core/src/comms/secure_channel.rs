@@ -30,6 +30,15 @@ struct RemoteKeys {
     expires_at: DateTime,
 }
 
+/// The longest secure channel token lifetime either side will use, 24 hours.
+///
+/// Authenticated encryption builds each chunk's initialization vector from the token and the
+/// sequence number, which wraps after 2^32 chunks. Renewing the token at least this often
+/// keeps the IV unique unless more than about 50,000 chunks a second are sent.
+/// A server may grant a token lifetime of up to 2^32 ms, around 49 days, so a client
+/// renews after 3/4 of this at the latest, whatever the server says.
+pub const MAX_TOKEN_LIFETIME_MS: u32 = 24 * 60 * 60 * 1000;
+
 /// Holds all of the security information related to this session
 pub struct SecureChannel {
     // The side of the secure channel that this role belongs to, client or server
@@ -219,7 +228,7 @@ impl SecureChannel {
         // Use the local time for token creation instead of the time in the message,
         // as that is server time, and we want to renew based on _client_ time.
         self.token_created_at = DateTime::now();
-        self.token_lifetime = channel_token.revised_lifetime;
+        self.token_lifetime = channel_token.revised_lifetime.min(MAX_TOKEN_LIFETIME_MS);
     }
 
     /// Set the ID of the secure channel, this is chosen by the server.
@@ -294,8 +303,8 @@ impl SecureChannel {
             false
         } else {
             // Check if secure channel 75% close to expiration in which case send a renew
-            let renew_lifetime = (self.token_lifetime * 3) / 4;
-            let renew_lifetime = Duration::milliseconds(renew_lifetime as i64);
+            let renew_lifetime = i64::from(self.token_lifetime) * 3 / 4;
+            let renew_lifetime = Duration::milliseconds(renew_lifetime);
             // Renew the token?
             DateTime::now() - self.token_created_at > renew_lifetime
         }
@@ -1079,8 +1088,8 @@ impl SecureChannel {
         }
     }
 
-    /// Set the token lifetime.
+    /// Set the token lifetime, at most [`MAX_TOKEN_LIFETIME_MS`].
     pub fn set_token_lifetime(&mut self, token_lifetime: u32) {
-        self.token_lifetime = token_lifetime;
+        self.token_lifetime = token_lifetime.min(MAX_TOKEN_LIFETIME_MS);
     }
 }

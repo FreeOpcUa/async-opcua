@@ -228,7 +228,8 @@ pub struct ServerConfig {
     #[serde(default = "defaults::max_timeout_ms")]
     pub max_timeout_ms: u32,
     /// Maximum lifetime of secure channel tokens. The client will request a number,
-    /// this just sets an upper limit on that value.
+    /// this just sets an upper limit on that value. Lifetimes are never longer than
+    /// 24 hours (`MAX_TOKEN_LIFETIME_MS`), whatever this is set to.
     /// Note that there is no lower limit, if a client sets an expiry of 0,
     /// we will just instantly time out.
     #[serde(default = "defaults::max_secure_channel_token_lifetime_ms")]

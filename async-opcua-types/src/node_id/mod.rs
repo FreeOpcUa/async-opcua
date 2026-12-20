@@ -5,10 +5,7 @@ use std::{
     fmt,
     io::{Read, Write},
     str::FromStr,
-    sync::{
-        atomic::{AtomicU32, Ordering},
-        LazyLock,
-    },
+    sync::atomic::{AtomicU32, Ordering},
 };
 
 mod id_ref;
@@ -178,39 +175,28 @@ impl BinaryDecodable for NodeId {
 impl FromStr for NodeId {
     type Err = StatusCode;
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        use regex::Regex;
-
-        // Parses a node from a string using the format specified in 5.3.1.10 part 6
+        // Parses a node from a string using the format specified in 5.1.12 part 6
         //
-        // ns=<namespaceindex>;<type>=<value>
-        //
-        // Where type:
-        //   i = NUMERIC
-        //   s = STRING
-        //   g = GUID
-        //   b = OPAQUE (ByteString)
-        //
-        // If namespace == 0, the ns=0; will be omitted
+        // <node-id>	        = <identifier>
+        // <node-id>	        =/ <namespace-index> ";" <identifier>
+        // <namespace-index>    = "ns=" 1*DIGIT
 
-        static RE: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"^(ns=(?P<ns>[0-9]+);)?(?P<t>[isgb]=.+)$").unwrap());
-
-        let captures = RE.captures(s).ok_or(StatusCode::BadNodeIdInvalid)?;
-
-        // Check namespace (optional)
-        let namespace = if let Some(ns) = captures.name("ns") {
-            ns.as_str()
-                .parse::<u16>()
-                .map_err(|_| StatusCode::BadNodeIdInvalid)?
-        } else {
-            0
+        let (namespace, s) = match s.strip_prefix("ns=") {
+            Some(s) => {
+                let (ns, s) = s.split_once(';').ok_or(StatusCode::BadNodeIdInvalid)?;
+                let ns = ns
+                    .parse::<u16>()
+                    .map_err(|_| StatusCode::BadNodeIdInvalid)?;
+                (ns, s)
+            }
+            None => (0, s),
         };
 
-        // Type identifier
-        let t = captures.name("t").unwrap();
-        Identifier::from_str(t.as_str())
-            .map(|t| NodeId::new(namespace, t))
-            .map_err(|_| StatusCode::BadNodeIdInvalid)
+        let identifier = s
+            .parse::<Identifier>()
+            .map_err(|_| StatusCode::BadNodeIdInvalid)?;
+
+        Ok(NodeId::new(namespace, identifier))
     }
 }
 

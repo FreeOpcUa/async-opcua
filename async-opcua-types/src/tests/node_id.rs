@@ -105,9 +105,10 @@ fn expanded_node_id() {
         "svr=5;ns=5;",
         "svr=5;ns=5;x=",
         "svr=5;ns u=foo;s=Hello World",
-        "nsu=foo;s=Hello World",
         "svr=5;nsu=foo;ns=5;s=Hello World",
         "svr=5;ns=5;nsu=foo;s=Hello World",
+        "svr=5;nsu=;s=Hello World",
+        "svr=5;nsu=foo;ns=0;s=Hello World",
     ]
     .iter()
     .for_each(|s| {
@@ -128,13 +129,13 @@ fn expanded_node_id() {
 
     // Test escaping into a string
     let node_id = ExpandedNodeId {
-        node_id: NodeId::from_str("ns=1;s=Hello World").unwrap(),
-        namespace_uri: UAString::from("http://foo;blah%"), // Contains escaped chars ; and %
-        server_index: 33, // Note this should not display because the urn is present
+        node_id: NodeId::from_str("ns=1;s=Hello World").unwrap(), // Note: ns=1 should not display because the urn is present
+        namespace_uri: UAString::from("http://foo;blah%"),        // Contains escaped chars ; and %
+        server_index: 33,
     };
     assert_eq!(
         format!("{node_id}"),
-        "svr=33;nsu=http://foo%3bblah%25;s=Hello World"
+        "svr=33;nsu=http://foo%3Bblah%25;s=Hello World"
     );
 
     // Turn node into and out of a string, ensure equals itself
@@ -147,6 +148,30 @@ fn expanded_node_id() {
     assert_eq!(
         ExpandedNodeId::from_str("svr=33;ns=1;s=Hello World").unwrap(),
         node_id
+    );
+
+    // Server index is optional
+    assert_eq!(
+        ExpandedNodeId::from_str("ns=1;s=Hello World").unwrap(),
+        ExpandedNodeId::from_str("svr=0;ns=1;s=Hello World").unwrap(),
+    );
+    assert_eq!(
+        ExpandedNodeId::from_str("nsu=foo;s=Hello World").unwrap(),
+        ExpandedNodeId::from_str("svr=0;nsu=foo;s=Hello World").unwrap(),
+    );
+
+    // So is ns or nsu
+    assert_eq!(
+        ExpandedNodeId::from_str("s=Hello World").unwrap(),
+        ExpandedNodeId::from_str("svr=0;ns=0;s=Hello World").unwrap(),
+    );
+
+    // http://opcfoundation.org/UA/ is not written
+    assert_eq!(
+        ExpandedNodeId::from_str("svr=0;nsu=http://opcfoundation.org/UA/;s=Hello World")
+            .unwrap()
+            .to_string(),
+        String::from("s=Hello World")
     );
 }
 

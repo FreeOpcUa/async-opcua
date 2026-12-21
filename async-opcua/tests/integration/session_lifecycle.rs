@@ -295,6 +295,23 @@ async fn rsa_dh_session_is_reactivated_after_connection_loss() {
     }
 }
 
+/// A server may refuse to move a session to a new channel. Here it must, since an
+/// anonymous session cannot move to a channel using Sign (Part 4, 5.7.3.1). The client
+/// then gives up on the old session and creates a new one.
+#[tokio::test]
+async fn refused_transfer_falls_back_to_a_new_session() {
+    let mode = reconnect_after_connection_loss(
+        SecurityPolicy::Basic256Sha256,
+        MessageSecurityMode::Sign,
+        IdentityToken::Anonymous,
+    )
+    .await;
+    assert!(
+        matches!(mode, SessionConnectMode::NewSession(_)),
+        "got {mode:?}"
+    );
+}
+
 async fn next_connect(
     modes: &mut tokio::sync::mpsc::UnboundedReceiver<SessionConnectMode>,
 ) -> SessionConnectMode {

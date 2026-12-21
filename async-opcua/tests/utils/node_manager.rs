@@ -62,6 +62,10 @@ pub struct TestNodeManagerImpl {
 pub struct IssueEmulation {
     pub fatal_read: AtomicU32,
     pub slow_read: AtomicBool,
+    /// Notify a value change from inside `create_monitored_items`, after reading the initial value.
+    pub notify_on_create: Mutex<Option<Variant>>,
+    /// Block inside `create_monitored_items` until the test adds a permit to this semaphore.
+    pub create_gate: Mutex<Option<std::sync::Arc<tokio::sync::Semaphore>>>,
 }
 
 /// Information about calls made to the node manager impl, for verifying in tests.
@@ -210,6 +214,22 @@ impl InMemoryNodeManagerImpl for TestNodeManagerImpl {
                 node.set_initial_value(value);
             }
             node.set_status(StatusCode::Good);
+        }
+
+        let notify = self.issues.notify_on_create.lock().clone();
+        if let Some(value) = notify {
+            context.subscriptions.notify_data_change(items.iter().map(|i| {
+                (
+                    DataValue::new_now(value.clone()),
+                    &i.item_to_monitor().node_id,
+                    AttributeId::Value,
+                )
+            }));
+        }
+
+        let gate = self.issues.create_gate.lock().clone();
+        if let Some(gate) = gate {
+            let _permit = gate.acquire().await.unwrap();
         }
     }
 
@@ -727,6 +747,10 @@ impl TestNodeManagerImpl {
             node_managers,
             issues: Default::default(),
         }
+    }
+
+    pub fn deleted_monitored_items(&self) -> Vec<NodeId> {
+        self.call_info.lock().delete_monitored_items.clone()
     }
 
     pub fn issues(&self) -> &IssueEmulation {

@@ -110,6 +110,111 @@ impl SubscriptionCacheInner {
     }
 }
 
+/// RAII guard for monitored items being created by node managers.
+///
+/// When this is created we immediately add the items to the subscription cache
+/// as "pending", so that notifications may arrive while items are being registered.
+/// They will not _release_ any notifications until creation is complete.
+///
+/// Call [`PendingMonitoredItems::finish`] once node managers are done. If this is dropped
+/// without being finished, for example because the request task panicked or was cancelled,
+/// the pending items are removed from the cache.
+pub(crate) struct PendingMonitoredItems {
+    cache: Arc<SubscriptionCache>,
+    session_id: u32,
+    subscription_id: u32,
+    items: Vec<(MonitoredItemHandle, MonitoredItemKey)>,
+    finished: bool,
+}
+
+impl PendingMonitoredItems {
+    /// Finish creating the pending monitored items, making successful ones visible
+    /// to the client and removing the rest.
+    ///
+    /// If this returns an error, it means that the entire creation request is now
+    /// invalid, and all the requested items must be deleted from the node managers.
+    pub(crate) fn finish(
+        mut self,
+        requests: &[CreateMonitoredItem],
+    ) -> Result<Vec<MonitoredItemCreateResult>, StatusCode> {
+        self.finished = true;
+        let mut lck = trace_write_lock!(self.cache.inner);
+
+        // The subscription may have been deleted or transferred to a different session
+        // while node managers were creating the items.
+        let owner = lck
+            .subscription_to_session
+            .get(&self.subscription_id)
+            .copied();
+        let cache = if owner == Some(self.session_id) {
+            lck.session_subscriptions.get(&self.session_id).cloned()
+        } else {
+            None
+        };
+        let result = match cache {
+            Some(cache) => cache
+                .lock()
+                .finish_pending_monitored_items(self.subscription_id, requests),
+            None => Err(StatusCode::BadSubscriptionIdInvalid),
+        };
+
+        match &result {
+            Ok(results) => {
+                for (create, res) in requests.iter().zip(results) {
+                    if !res.status_code.is_good() {
+                        Self::remove_lookup(&mut lck, create.handle(), &self.items);
+                    }
+                }
+            }
+            Err(_) => self.remove_all(&mut lck),
+        }
+
+        result
+    }
+
+    fn remove_lookup(
+        lck: &mut SubscriptionCacheInner,
+        handle: MonitoredItemHandle,
+        items: &[(MonitoredItemHandle, MonitoredItemKey)],
+    ) {
+        let Some((_, key)) = items.iter().find(|(h, _)| *h == handle) else {
+            return;
+        };
+        if let Some(it) = lck.monitored_items.get_mut(key) {
+            it.remove(&handle);
+        }
+    }
+
+    /// Remove all pending items from the cache, wherever the subscription currently lives.
+    fn remove_all(&self, lck: &mut SubscriptionCacheInner) {
+        if let Some(cache) = lck
+            .subscription_to_session
+            .get(&self.subscription_id)
+            .and_then(|s| lck.session_subscriptions.get(s))
+        {
+            let handles: Vec<_> = self.items.iter().map(|(h, _)| *h).collect();
+            cache
+                .lock()
+                .remove_pending_monitored_items(self.subscription_id, &handles);
+        }
+        for (handle, key) in &self.items {
+            if let Some(it) = lck.monitored_items.get_mut(key) {
+                it.remove(handle);
+            }
+        }
+    }
+}
+
+impl Drop for PendingMonitoredItems {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let mut lck = trace_write_lock!(self.cache.inner);
+        self.remove_all(&mut lck);
+    }
+}
+
 /// Structure storing all subscriptions and monitored items on the server.
 /// Used to notify users of changes.
 ///
@@ -434,42 +539,52 @@ impl SubscriptionCache {
         }
     }
 
-    pub(crate) fn create_monitored_items(
-        &self,
+    /// Register monitored items as pending before they are passed to node managers.
+    ///
+    /// Pending monitored items receive notifications, so that nothing is lost if node managers
+    /// produce notifications while creating them, but they are not published until
+    /// [`PendingMonitoredItems::finish`] is called. If the returned guard is dropped without
+    /// being finished, the pending items are removed.
+    pub(crate) fn register_pending_monitored_items(
+        self: &Arc<Self>,
         session_id: u32,
         subscription_id: u32,
         requests: &[CreateMonitoredItem],
-    ) -> Result<Vec<MonitoredItemCreateResult>, StatusCode> {
+    ) -> Result<PendingMonitoredItems, StatusCode> {
         let mut lck = trace_write_lock!(self.inner);
         let Some(cache) = lck.session_subscriptions.get(&session_id).cloned() else {
             return Err(StatusCode::BadNoSubscription);
         };
 
-        let mut cache_lck = cache.lock();
-        let result = cache_lck.create_monitored_items(subscription_id, requests);
-        if let Ok(res) = &result {
-            for (create, res) in requests.iter().zip(res.iter()) {
-                if res.status_code.is_good() {
-                    let key = MonitoredItemKey {
-                        id: create.item_to_monitor().node_id.clone(),
-                        attribute_id: create.item_to_monitor().attribute_id,
-                    };
+        let handles = cache
+            .lock()
+            .register_pending_monitored_items(subscription_id, requests)?;
 
-                    let index_range = create.item_to_monitor().index_range.clone();
-
-                    lck.monitored_items.entry(key).or_default().insert(
-                        create.handle(),
-                        MonitoredItemEntry {
-                            enabled: !matches!(create.monitoring_mode(), MonitoringMode::Disabled),
-                            index_range,
-                            data_encoding: create.item_to_monitor().data_encoding.clone(),
-                        },
-                    );
-                }
-            }
+        let mut items = Vec::with_capacity(handles.len());
+        for create in requests.iter().filter(|r| r.is_pending_node_manager()) {
+            let key = MonitoredItemKey {
+                id: create.item_to_monitor().node_id.clone(),
+                attribute_id: create.item_to_monitor().attribute_id,
+            };
+            lck.monitored_items.entry(key.clone()).or_default().insert(
+                create.handle(),
+                MonitoredItemEntry {
+                    enabled: !matches!(create.monitoring_mode(), MonitoringMode::Disabled),
+                    index_range: create.item_to_monitor().index_range.clone(),
+                    data_encoding: create.item_to_monitor().data_encoding.clone(),
+                },
+            );
+            items.push((create.handle(), key));
         }
+        debug_assert_eq!(items.len(), handles.len());
 
-        result
+        Ok(PendingMonitoredItems {
+            cache: self.clone(),
+            session_id,
+            subscription_id,
+            items,
+            finished: false,
+        })
     }
 
     pub(crate) fn modify_monitored_items(

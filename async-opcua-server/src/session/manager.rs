@@ -1179,4 +1179,171 @@ mod tests {
         assert!(!same_certificate(None, Some(&a)));
         assert!(same_certificate(None, None));
     }
+
+    mod channel_binding {
+        use std::{path::Path, sync::Arc};
+
+        use opcua_core::{
+            comms::{
+                chunker::Chunker, secure_channel::SecureChannel,
+                sequence_number::SequenceNumberHandle,
+            },
+            Message, RequestMessage, ResponseMessage,
+        };
+        use opcua_crypto::{
+            create_signature_data, random, CertificateStore, CertificateStoreConfig, PrivateKey,
+            SecureChannelRole, SecurityPolicy, SessionSignatureContext, X509Data, X509,
+        };
+        use opcua_types::{
+            ApplicationDescription, MessageSecurityMode, NodeId, OpenSecureChannelRequest,
+            OpenSecureChannelResponse, SecurityTokenRequestType, StatusCode, UAString,
+        };
+
+        use super::{Session, SessionManager};
+        use crate::{identity_token::IdentityToken, ServerBuilder};
+
+        const POLICY: SecurityPolicy = SecurityPolicy::RsaDhAesGcm;
+        const MODE: MessageSecurityMode = MessageSecurityMode::SignAndEncrypt;
+
+        fn make_keys(name: &str) -> (X509, PrivateKey) {
+            X509::cert_and_pkey(&X509Data {
+                key_size: 2048,
+                common_name: name.to_string(),
+                organization: "org".to_string(),
+                organizational_unit: "unit".to_string(),
+                country: "EN".to_string(),
+                state: "London".to_string(),
+                alt_host_names: vec![format!("urn:{name}")].into(),
+                certificate_duration_days: 60,
+            })
+            .unwrap()
+        }
+
+        fn rsa_dh_channel(
+            role: SecureChannelRole,
+            own: &(X509, PrivateKey),
+            remote: &X509,
+        ) -> SecureChannel {
+            let store = CertificateStore::new(
+                Path::new("./nonexistent-pki"),
+                CertificateStoreConfig::default(),
+            );
+            let mut channel = SecureChannel::new(Arc::new(store), role, Default::default());
+            channel.set_security_policy(POLICY);
+            channel.set_security_mode(MODE);
+            channel.set_cert(Some(own.0.clone()));
+            channel.set_private_key(Some(own.1.clone()));
+            channel.set_remote_cert(Some(remote.clone()));
+            channel
+        }
+
+        /// Encode a single chunk message and apply the channel's security to it.
+        fn seal(channel: &SecureChannel, message: &impl Message) -> Vec<u8> {
+            let chunks =
+                Chunker::encode(SequenceNumberHandle::new(false), 1, 0, 0, channel, message)
+                    .unwrap();
+            assert_eq!(chunks.len(), 1);
+            let mut out = vec![0u8; chunks[0].data.len() + 4096];
+            let size = channel.apply_security(&chunks[0], 0, &mut out).unwrap();
+            out.truncate(size);
+            out
+        }
+
+        /// Open an RSA-DH channel with a real OpenSecureChannel exchange, returning its
+        /// client and server ends, which then share a channel thumbprint. Like a real
+        /// exchange, the messages carry fresh Diffie-Hellman public keys, which make each
+        /// channel's thumbprint unique.
+        fn open_channel(
+            client_keys: &(X509, PrivateKey),
+            server_keys: &(X509, PrivateKey),
+        ) -> (SecureChannel, SecureChannel) {
+            let mut client = rsa_dh_channel(SecureChannelRole::Client, client_keys, &server_keys.0);
+            let mut server = rsa_dh_channel(SecureChannelRole::Server, server_keys, &client_keys.0);
+            client.begin_key_exchange();
+            server.begin_key_exchange();
+            let request: RequestMessage = OpenSecureChannelRequest {
+                request_header: Default::default(),
+                client_protocol_version: 0,
+                request_type: SecurityTokenRequestType::Issue,
+                security_mode: MODE,
+                client_nonce: client.local_nonce_as_byte_string(),
+                requested_lifetime: 60_000,
+            }
+            .into();
+            server
+                .verify_and_remove_security_server(seal(&client, &request).into(), 0)
+                .unwrap();
+            let response: ResponseMessage = OpenSecureChannelResponse {
+                response_header: Default::default(),
+                server_protocol_version: 0,
+                security_token: Default::default(),
+                server_nonce: server.local_nonce_as_byte_string(),
+            }
+            .into();
+            client
+                .verify_and_remove_security(seal(&server, &response).into(), 0)
+                .unwrap();
+            assert!(client.channel_thumbprint().is_some());
+            assert_eq!(client.channel_thumbprint(), server.channel_thumbprint());
+            (client, server)
+        }
+
+        /// With the secure channel enhancements, the client signature in ActivateSession
+        /// covers the channel it is sent on (Part 4, 6.1.8). A signature made for one
+        /// channel is rejected on another, even between the same client and server, so a
+        /// captured ActivateSession cannot move the session to another channel.
+        #[tokio::test]
+        async fn client_signature_is_bound_to_the_channel() {
+            let (_server, handle) = ServerBuilder::new_anonymous("channel binding test")
+                .without_node_managers()
+                .build()
+                .expect("test server should build");
+            let client_keys = make_keys("client");
+            let server_keys = make_keys("server");
+            let (client_a, server_a) = open_channel(&client_keys, &server_keys);
+            let (_, server_b) = open_channel(&client_keys, &server_keys);
+            assert_ne!(server_a.channel_thumbprint(), server_b.channel_thumbprint());
+
+            let client_nonce = random::byte_string(32);
+            let session_nonce = random::byte_string(32);
+            let session = Session::create(
+                handle.info(),
+                NodeId::new(0, 1),
+                1,
+                60_000,
+                0,
+                0,
+                UAString::from("opc.tcp://localhost"),
+                POLICY.to_uri().to_string(),
+                IdentityToken::None,
+                Some(client_keys.0.clone()),
+                Some(server_keys.0.clone()),
+                Some(server_keys.1.clone()),
+                session_nonce.clone(),
+                client_nonce.clone(),
+                UAString::from("channel-binding-test"),
+                ApplicationDescription::default(),
+                MODE,
+            );
+
+            // The client signs for channel A, from its own end of the channel.
+            let context = SessionSignatureContext {
+                server_certificate: Some(server_keys.0.clone()),
+                client_certificate: Some(client_keys.0.clone()),
+                client_nonce: client_nonce.as_ref().to_vec(),
+                ..client_a.session_signature_context()
+            };
+            let data = context
+                .client_signature_data(POLICY, session_nonce.as_ref())
+                .unwrap();
+            let signature = create_signature_data(&client_keys.1, POLICY, &data).unwrap();
+
+            SessionManager::verify_client_signature(POLICY, &session, &server_a, &signature)
+                .unwrap();
+            let err =
+                SessionManager::verify_client_signature(POLICY, &session, &server_b, &signature)
+                    .unwrap_err();
+            assert_eq!(err.status(), StatusCode::BadSecurityChecksFailed);
+        }
+    }
 }

@@ -1719,3 +1719,32 @@ async fn session_nonce_length_is_independent_of_the_channel_nonce() {
     .unwrap();
     assert_eq!(activated.server_nonce.len(), 32);
 }
+
+/// A connection carries one secure channel: the server refuses a second Issue on it, rather
+/// than carrying the first channel's state over to the second.
+#[tokio::test]
+async fn second_issue_on_an_open_channel_is_rejected() {
+    let tester = Tester::new_default_server(true).await;
+    let (channel, _) = bare_channel(&tester).await;
+
+    let request = opcua_types::OpenSecureChannelRequest {
+        request_header: opcua_types::RequestHeader {
+            request_handle: channel.request_handle(),
+            timestamp: opcua_types::DateTime::now(),
+            timeout_hint: 5_000,
+            ..Default::default()
+        },
+        client_protocol_version: 0,
+        request_type: opcua_types::SecurityTokenRequestType::Issue,
+        security_mode: MessageSecurityMode::None,
+        client_nonce: ByteString::null(),
+        requested_lifetime: 60_000,
+    };
+    let res = channel.send(request, Duration::from_secs(5)).await;
+    // Without the check, the server answers on a new channel, which the client rejects with
+    // another status.
+    assert_eq!(
+        res.map_err(|e| e.status()).err(),
+        Some(StatusCode::BadTcpSecureChannelUnknown)
+    );
+}

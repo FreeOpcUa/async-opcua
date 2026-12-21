@@ -764,9 +764,11 @@ impl SessionController {
         let secure_channel_id = match request.request_type {
             SecurityTokenRequestType::Issue => {
                 trace!("Request type == Issue");
-                // check to see if renew has been called before or not
-                if self.secure_channel_state.renew_count > 0 {
-                    error!("Asked to issue token on session that has called renew before");
+                // Issuing a new channel when one is already open isn't allowed. Reject it.
+                // We could close the channel here, but there really isn't a strong reason to.
+                if self.secure_channel_state.issued {
+                    error!("Asked to issue a token on a connection whose secure channel is already open");
+                    return Err(StatusCode::BadTcpSecureChannelUnknown);
                 }
                 self.secure_channel_state.create_secure_channel_id()
             }

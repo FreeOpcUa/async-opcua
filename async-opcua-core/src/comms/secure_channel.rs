@@ -10,9 +10,9 @@ use chrono::Duration;
 use tracing::{error, trace};
 
 use opcua_crypto::{
-    CertificateStore, ChunkContext, DecryptionState, EncryptionState, KeyExchange, KeySize,
-    PaddingInfo, PrivateKey, PublicKey, SecureChannelRole, SecurityPolicy, SessionSignatureContext,
-    SymmetricKeys, X509,
+    CertificateStore, ChainedSecret, ChunkContext, DecryptionState, EncryptionState, KeyExchange,
+    KeySize, PaddingInfo, PrivateKey, PublicKey, SecureChannelRole, SecurityPolicy,
+    SessionSignatureContext, SymmetricKeys, X509,
 };
 use opcua_types::{
     status_code::StatusCode, ByteString, ChannelSecurityToken, ContextOwned, DateTime,
@@ -87,6 +87,9 @@ pub struct SecureChannel {
     /// Set while sending and receiving OpenSecureChannel messages, which happens under a
     /// shared reference.
     channel_binding: Mutex<ChannelBinding>,
+    /// The previous secret. With secure channel enhancements enabled, this is chained
+    /// into the new keys.
+    chained_secret: ChainedSecret,
 
     /// Client (i.e. other end's set of keys) Symmetric Signing Key, Encrypt Key, IV
     ///
@@ -131,6 +134,7 @@ impl SecureChannel {
             remote_keys: HashMap::new(),
             key_exchange_state: None,
             channel_binding: Mutex::new(ChannelBinding::default()),
+            chained_secret: ChainedSecret::default(),
         }
     }
 
@@ -174,6 +178,7 @@ impl SecureChannel {
             remote_keys: HashMap::new(),
             key_exchange_state: None,
             channel_binding: Mutex::new(ChannelBinding::default()),
+            chained_secret: ChainedSecret::default(),
         }
     }
 
@@ -235,6 +240,7 @@ impl SecureChannel {
     /// Clear the configured security token.
     pub fn clear_security_token(&mut self) {
         *self.channel_binding.get_mut() = ChannelBinding::default();
+        self.chained_secret = ChainedSecret::default();
         self.secure_channel_id = 0;
         self.token_id = 0;
         self.token_created_at = DateTime::now();
@@ -507,7 +513,13 @@ impl SecureChannel {
             ));
         };
 
-        let key_pair = exchange.derive_keypair(&self.remote_nonce)?;
+        // Part 6, 6.8.1: with the secure channel enhancements, renewals chain the secret
+        // the current keys were derived from into the new keys.
+        let key_pair = if self.security_policy.secure_channel_enhancements() {
+            exchange.derive_keypair(&self.remote_nonce, &mut self.chained_secret)
+        } else {
+            exchange.derive_keypair(&self.remote_nonce, &mut ChainedSecret::default())
+        }?;
 
         self.insert_remote_keys(key_pair.remote);
         self.local_keys = Some(key_pair.local);

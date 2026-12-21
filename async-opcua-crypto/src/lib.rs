@@ -25,7 +25,7 @@ pub use policy::{PaddingInfo, SecureChannelRole, SymmetricKeys};
 pub use security_policy::SecurityPolicy;
 pub use session_signature::SessionSignatureContext;
 pub use state::{ChunkContext, DecryptionState, EncryptionState, MESSAGE_SIZE_OFFSET};
-pub use symmetric::key_exchange::{KeyExchange, SymmetricKeyPair};
+pub use symmetric::key_exchange::{ChainedSecret, KeyExchange, SymmetricKeyPair};
 pub use thumbprint::Thumbprint;
 pub use user_identity::{
     legacy_decrypt_secret, legacy_encrypt_secret, verify_x509_identity_token,

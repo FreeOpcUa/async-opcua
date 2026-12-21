@@ -1,5 +1,68 @@
 # Changelog
 
+## Next Release
+
+Adds the `RSA-DH-AesGcm` security policy, the first policy with authenticated encryption (AEAD). Much of the groundwork, like Diffie-Hellman key exchange, HKDF key derivation and the secure channel enhancements, will be reused by the ECC policies.
+
+### Common
+
+#### Added
+
+ - Add the `RSA-DH-AesGcm` security policy (`SecurityPolicy::RsaDhAesGcm`): finite field Diffie-Hellman key exchange with the ffdhe3072 group, HKDF-SHA256 key derivation and AES-128-GCM authenticated encryption.
+ - Implement the secure channel enhancements required by the RSA-DH policies (OPC UA Part 4, 6.1.8 and Part 6, 6.7.5 and 6.8.1):
+   - The first OpenSecureChannel response also signs the request's signature, and its signature becomes the channel thumbprint.
+   - Renewals chain the secret the current keys were derived from into the new keys.
+   - CreateSession and ActivateSession signatures, including X509 user token signatures, cover the channel thumbprint, the certificates and both nonces. A signature made for one channel is rejected on another.
+   - `SignatureData.algorithm` is left empty, and ignored when verifying.
+ - Add `SessionSignatureContext`, which builds the data signed in the session handshake, and `SecureChannel::channel_thumbprint` and `SecureChannel::session_signature_context`.
+ - Add `SecurityPolicy::secure_channel_enhancements` and `SecurityPolicy::certificate_thumbprint`.
+ - Add `ChainedSecret`, for enhancement 2, chaining secrets.
+
+#### Changed
+
+ - **Breaking:** `create_signature_data` and `verify_signature_data` take the data to sign, instead of a certificate and a nonce. See `SessionSignatureContext`.
+ - **Breaking:** `verify_x509_identity_token` takes a `SessionSignatureContext` instead of the server certificate.
+ - **Breaking:** `KeyExchange::derive_keypair` takes a `&mut ChainedSecret`.
+ - **Breaking:** `AesKey` is renamed to `SymmetricKey`, and `AesDerivedKeys` to `SymmetricKeys`.
+ - **Breaking:** Rework of the message security methods:
+   - `SecurityPolicy::symmetric_encrypt` and `symmetric_decrypt` are replaced by `symmetric_sign_and_encrypt` and `symmetric_decrypt_and_verify`, which work on the new `EncryptionState` and `DecryptionState` with a `ChunkContext`. `symmetric_verify_signature` is replaced by `symmetric_verify`.
+   - Add `SecurityPolicy::asymmetric_sign_and_encrypt` and `asymmetric_decrypt_and_verify`.
+   - `SecurityPolicy::symmetric_padding_info` and `asymmetric_padding_info` return an `Option`, which is `None` for policies without padding, and `asymmetric_padding_info` takes the remote key size instead of the key.
+   - `SecureChannel::apply_security` and `verify_and_remove_security` have changed signatures, and `SecureChannel::update_message_size_and_truncate` is removed.
+ - **Breaking:** `SecurityPolicy::random_nonce` is removed: nonces come from the key exchange.
+ - Secure channel lifetimes are now capped at `MAX_TOKEN_LIFETIME_MS`, 24 hours. This is required because AEAD policies rely on the sequence number for unique IVs, and 24 hours is low enough that a repeat sequence number is implausible.
+
+#### Fixed
+
+ - Fix a panic when decrypting an RSA-encrypted message whose length is not a whole number of key-sized blocks. OpenSecureChannel requests are decrypted before the sender's certificate is checked, so anyone who could reach the server could trigger it.
+ - The client checks that the OpenSecureChannel response is signed by the certificate of the server the channel was opened to (Part 6, 6.7.4), for every security policy.
+ - Fix a potential overflow in the secure channel token lifetime.
+ - The session nonce length is independent of the secure channel nonce length. This affects both client and server.
+
+### Client
+
+#### Added
+
+ - Add `AsyncSecureChannel::renew_security_token`, to renew the security token immediately, for example to rotate keys. This is primarily useful for testing, or potentially in environments without a good monotonic system clock.
+ - Add `AsyncSecureChannel::secure_channel_id`, `token_id` and `token_lifetime`.
+
+#### Fixed
+
+
+### Server
+
+#### Added
+
+ - Add `ServerEndpoint::new_rsa_dh_aes_gcm_sign` and `new_rsa_dh_aes_gcm_sign_encrypt`.
+
+#### Changed
+
+ - **Breaking:** `ServerInfo::authenticate_endpoint` takes a `&SessionSignatureContext` instead of the server certificate.
+
+#### Fixed
+
+ - Reject a second Issue request on a connection with an already open secure channel.
+
 ## 0.20.1 - 2026-12-21
 
 Minor release which fixes some bugs in the 0.20 release.

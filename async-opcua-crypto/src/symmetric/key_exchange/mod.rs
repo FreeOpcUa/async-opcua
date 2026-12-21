@@ -1,6 +1,9 @@
 mod rsa;
 mod rsadh;
 
+use std::fmt;
+
+use crypto_bigint::zeroize::Zeroizing;
 use opcua_types::{Error, StatusCode};
 pub(crate) use rsa::RsaEncryptedKeyExchange;
 pub(crate) use rsadh::{RsaDiffieHellman, FFDHE3072};
@@ -98,6 +101,51 @@ pub struct SymmetricKeyPair {
     pub remote: SymmetricKeys,
 }
 
+/// The previous iteration key-generating secret.
+///
+/// When secure channel enhancements are enabled, this is XOR'd into the new
+/// shared secret before deriving keys, and the result becomes the next chained secret.
+/// See OPC-UA Part 6, 6.8.1.
+#[derive(Default)]
+pub struct ChainedSecret(Option<Zeroizing<Vec<u8>>>);
+
+impl fmt::Debug for ChainedSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ChainedSecret(..)")
+    }
+}
+
+impl ChainedSecret {
+    /// `secret` chained with the previous secret, if there is one.
+    pub(crate) fn chain(
+        &self,
+        mut secret: Zeroizing<Vec<u8>>,
+    ) -> Result<Zeroizing<Vec<u8>>, Error> {
+        if let Some(previous) = &self.0 {
+            // The secrets of one key exchange algorithm all have the same length.
+            if previous.len() != secret.len() {
+                return Err(Error::new(
+                    StatusCode::BadInternalError,
+                    format!(
+                        "Cannot chain a {} byte secret with a {} byte secret",
+                        secret.len(),
+                        previous.len()
+                    ),
+                ));
+            }
+            for (byte, previous) in secret.iter_mut().zip(previous.iter()) {
+                *byte ^= previous;
+            }
+        }
+        Ok(secret)
+    }
+
+    /// Replace the secret, once keys have been derived from it.
+    pub(crate) fn set(&mut self, secret: Zeroizing<Vec<u8>>) {
+        self.0 = Some(secret);
+    }
+}
+
 /// Trait for performing an OPC-UA key exchange to derive symmetric keys.
 pub trait KeyExchange: Send + Sync {
     /// Get the local nonce (public key or random bytes) to send to the other party.
@@ -107,7 +155,14 @@ pub trait KeyExchange: Send + Sync {
     fn set_local_nonce(&mut self, local_nonce: &[u8]);
 
     /// Derive the symmetric keypair from the remote nonce (public key or random bytes).
-    fn derive_keypair(&self, remote_nonce: &[u8]) -> Result<SymmetricKeyPair, Error>;
+    ///
+    /// If this exchange uses secure channel enhancements, `chain` is updated
+    /// with the new secret, so that it can be used for the next renewal.
+    fn derive_keypair(
+        &self,
+        remote_nonce: &[u8],
+        chain: &mut ChainedSecret,
+    ) -> Result<SymmetricKeyPair, Error>;
 }
 
 /// Key exchange wrapper for the "None" security mode.
@@ -128,7 +183,11 @@ impl KeyExchange for NoneKeyExchange {
 
     fn set_local_nonce(&mut self, _local_nonce: &[u8]) {}
 
-    fn derive_keypair(&self, _remote_nonce: &[u8]) -> Result<SymmetricKeyPair, Error> {
+    fn derive_keypair(
+        &self,
+        _remote_nonce: &[u8],
+        _chain: &mut ChainedSecret,
+    ) -> Result<SymmetricKeyPair, Error> {
         Err(Error::new(
             StatusCode::BadSecurityChecksFailed,
             "Key exchange not supported for None security policy",

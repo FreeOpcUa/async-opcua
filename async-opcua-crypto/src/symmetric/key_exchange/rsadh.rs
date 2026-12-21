@@ -11,7 +11,7 @@ use crypto_bigint::{
 use hkdf::Hkdf;
 use opcua_types::{Error, StatusCode};
 
-use super::{derive_hkdf_keypair, DerivedKeyLengths, KeyExchange, SymmetricKeyPair};
+use super::{derive_hkdf_keypair, ChainedSecret, DerivedKeyLengths, KeyExchange, SymmetricKeyPair};
 use crate::{
     policy::rsadh::{AeadAlgorithm, RsaDhSecurityPolicy},
     random, SecureChannelRole,
@@ -155,7 +155,11 @@ impl<T: RsaDhSecurityPolicy + 'static> KeyExchange for RsaDiffieHellman<T> {
         *self = Self::with_private_key(self.role, U3072::from_be_slice(&bytes[..]));
     }
 
-    fn derive_keypair(&self, remote_nonce: &[u8]) -> Result<SymmetricKeyPair, Error> {
+    fn derive_keypair(
+        &self,
+        remote_nonce: &[u8],
+        chain: &mut ChainedSecret,
+    ) -> Result<SymmetricKeyPair, Error> {
         let remote_key = Self::decode_remote_key(remote_nonce)?;
         let mut shared_secret = Self::modpow(&remote_key, &self.private_key);
         // Impossible for a valid public key in the prime order subgroup, but cheap to check.
@@ -165,11 +169,12 @@ impl<T: RsaDhSecurityPolicy + 'static> KeyExchange for RsaDiffieHellman<T> {
                 "Diffie-Hellman shared secret is invalid",
             ));
         }
-        let secret_bytes = Zeroizing::new(shared_secret.to_be_bytes());
+        let secret_bytes = Zeroizing::new(shared_secret.to_be_bytes().to_vec());
         shared_secret.zeroize();
+        let secret_bytes = chain.chain(secret_bytes)?;
 
         let hkdf_error = |_| Error::new(StatusCode::BadInternalError, "HKDF expansion failed");
-        derive_hkdf_keypair(
+        let key_pair = derive_hkdf_keypair(
             self.role,
             &self.local_nonce,
             remote_nonce,
@@ -183,7 +188,9 @@ impl<T: RsaDhSecurityPolicy + 'static> KeyExchange for RsaDiffieHellman<T> {
                     .expand(salt, data)
                     .map_err(hkdf_error)
             },
-        )
+        )?;
+        chain.set(secret_bytes);
+        Ok(key_pair)
     }
 }
 
@@ -195,7 +202,9 @@ mod tests {
     };
 
     use super::{RsaDiffieHellman, FFDHE3072, GENERATOR};
-    use crate::{policy::rsadh::RsaDhAesGcm, KeyExchange, SecureChannelRole, SymmetricKeys};
+    use crate::{
+        policy::rsadh::RsaDhAesGcm, ChainedSecret, KeyExchange, SecureChannelRole, SymmetricKeys,
+    };
 
     type Exchange = RsaDiffieHellman<RsaDhAesGcm>;
 
@@ -238,8 +247,12 @@ mod tests {
         assert_eq!(client.get_local_nonce().len(), 384);
         assert_ne!(client.get_local_nonce(), server.get_local_nonce());
 
-        let client_keys = client.derive_keypair(&server.get_local_nonce()).unwrap();
-        let server_keys = server.derive_keypair(&client.get_local_nonce()).unwrap();
+        let client_keys = client
+            .derive_keypair(&server.get_local_nonce(), &mut ChainedSecret::default())
+            .unwrap();
+        let server_keys = server
+            .derive_keypair(&client.get_local_nonce(), &mut ChainedSecret::default())
+            .unwrap();
         assert_same_keys(&client_keys.local, &server_keys.remote);
         assert_same_keys(&client_keys.remote, &server_keys.local);
         assert_ne!(
@@ -283,7 +296,9 @@ mod tests {
             ("p", p),
             ("above p", vec![0xffu8; 384]),
         ] {
-            let error = exchange.derive_keypair(&nonce).err();
+            let error = exchange
+                .derive_keypair(&nonce, &mut ChainedSecret::default())
+                .err();
             assert_eq!(
                 error.map(|e| e.status()),
                 Some(opcua_types::StatusCode::BadNonceInvalid),
@@ -316,7 +331,9 @@ mod tests {
             from_hex("52cd1df6bf8bab26404dc7ac270982db")[..]
         );
 
-        let keys = client.derive_keypair(&server.get_local_nonce()).unwrap();
+        let keys = client
+            .derive_keypair(&server.get_local_nonce(), &mut ChainedSecret::default())
+            .unwrap();
         assert_eq!(
             keys.local.encryption_key.value(),
             &from_hex("05ca11e2471a48c9931bf1edabdec156")[..]
@@ -333,5 +350,85 @@ mod tests {
             keys.remote.initialization_vector,
             from_hex("ee4bab6bbd72ed3d6ab1845a")
         );
+    }
+
+    fn exchange(role: SecureChannelRole, private_key: &str) -> Exchange {
+        let mut exchange = Exchange::new(role);
+        exchange.set_local_nonce(&from_hex(private_key));
+        exchange
+    }
+
+    fn assert_client_keys(keys: &SymmetricKeys, key: &str, iv: &str) {
+        assert_eq!(keys.encryption_key.value(), &from_hex(key)[..]);
+        assert_eq!(keys.initialization_vector, from_hex(iv));
+    }
+
+    /// Part 6, 6.8.1: on renewal, the IKM the current keys were derived from is XORed into
+    /// the new shared secret, and the result is the IKM of the new keys. Checked against an
+    /// independent implementation, as above.
+    #[test]
+    fn renewals_chain_the_previous_secret() {
+        const CLIENT_1: &str =
+            "40000000000000000000000000000000000000123456789abcdef0123456789abcdef";
+        const SERVER_1: &str =
+            "4000000000000000000000000000000000000fedcba9876543210fedcba9876543210";
+        const CLIENT_2: &str =
+            "400000000000000000000000000000000000111111111111111122222222222222222";
+        const SERVER_2: &str =
+            "400000000000000000000000000000000000333333333333333344444444444444444";
+
+        let mut client_chain = ChainedSecret::default();
+        let mut server_chain = ChainedSecret::default();
+        let mut run = |client: &str, server: &str| {
+            let client = exchange(SecureChannelRole::Client, client);
+            let server = exchange(SecureChannelRole::Server, server);
+            let client_keys = client
+                .derive_keypair(&server.get_local_nonce(), &mut client_chain)
+                .unwrap();
+            let server_keys = server
+                .derive_keypair(&client.get_local_nonce(), &mut server_chain)
+                .unwrap();
+            assert_same_keys(&client_keys.local, &server_keys.remote);
+            assert_same_keys(&client_keys.remote, &server_keys.local);
+            client_keys.local
+        };
+
+        // The first exchange has nothing to chain.
+        let keys = run(CLIENT_1, SERVER_1);
+        assert_client_keys(
+            &keys,
+            "05ca11e2471a48c9931bf1edabdec156",
+            "28caf69346d11c6b5e5fc1da",
+        );
+        let keys = run(CLIENT_2, SERVER_2);
+        assert_client_keys(
+            &keys,
+            "19f892b48777914e8d9f1873fab9aa74",
+            "ae4c0fd2faeb4b2fcdc51e6d",
+        );
+        // The chained secret carries every earlier exchange.
+        let keys = run(CLIENT_2, SERVER_1);
+        assert_client_keys(
+            &keys,
+            "3513a9186cab5aa287309b156b9d1ce6",
+            "4c19ba03a5b8ccd15625d846",
+        );
+    }
+
+    /// A failed exchange leaves the chained secret as it was.
+    #[test]
+    fn a_failed_exchange_does_not_change_the_chain() {
+        let mut chain = ChainedSecret::default();
+        let client = Exchange::new(SecureChannelRole::Client);
+        let server = Exchange::new(SecureChannelRole::Server);
+        client
+            .derive_keypair(&server.get_local_nonce(), &mut chain)
+            .unwrap();
+        let mut after_failure = ChainedSecret::default();
+        after_failure.set(chain.0.clone().unwrap());
+        assert!(client
+            .derive_keypair(&[0u8; 384], &mut after_failure)
+            .is_err());
+        assert_eq!(after_failure.0, chain.0);
     }
 }

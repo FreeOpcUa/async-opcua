@@ -91,4 +91,47 @@ pub async fn run_connect_tests(runner: &Runner, ctx: &mut ClientTestState) {
             )
             .await;
     }
+
+    for mode in [
+        MessageSecurityMode::Sign,
+        MessageSecurityMode::SignAndEncrypt,
+    ] {
+        runner
+            .run_test(
+                &format!("Renew RSA-DH-AesGcm:{mode} twice"),
+                with_session(
+                    test_renewals,
+                    SecurityPolicy::RsaDhAesGcm,
+                    mode,
+                    IdentityToken::UserName("test".to_owned(), "pass".into()),
+                    ctx,
+                ),
+            )
+            .await;
+    }
+}
+
+/// Renew an RSA-DH channel's token twice, sending a request after each renewal. With the
+/// secure channel enhancements each renewal chains the secret of the previous keys into
+/// the new ones (Part 6, 6.8.1), so the second renewal checks that the chained secret is
+/// carried on, not just the last shared secret. The renewals are forced, since the .NET
+/// server's shortest token lifetime is a minute.
+async fn test_renewals(session: Arc<Session>, ctx: &mut ClientTestState) {
+    let channel_id = session.channel().secure_channel_id();
+    let first_token = session.channel().token_id();
+    for renewal in 1..=2 {
+        session.channel().renew_security_token().await.unwrap();
+        assert_ne!(
+            session.channel().token_id(),
+            first_token,
+            "renewal {renewal}"
+        );
+        // A request on the new keys, which fails if the two sides derived different ones.
+        test_connect_inner(session.clone(), ctx).await;
+        assert_eq!(
+            session.channel().secure_channel_id(),
+            channel_id,
+            "the client reconnected after renewal {renewal}"
+        );
+    }
 }

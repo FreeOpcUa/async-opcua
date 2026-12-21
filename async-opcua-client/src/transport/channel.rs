@@ -157,6 +157,18 @@ impl AsyncSecureChannel {
         secure_channel.security_policy()
     }
 
+    /// The ID of the secure channel, assigned by the server. It changes when the client
+    /// reconnects, and is 0 while there is no channel.
+    pub fn secure_channel_id(&self) -> u32 {
+        trace_read_lock!(self.secure_channel).secure_channel_id()
+    }
+
+    /// The ID of the current security token, assigned by the server. It changes when the
+    /// token is renewed.
+    pub fn token_id(&self) -> u32 {
+        trace_read_lock!(self.secure_channel).token_id()
+    }
+
     /// Get the lifetime of the current security token in milliseconds, as revised by the
     /// server and capped at 24 hours. The token is renewed once 3/4 of it has passed.
     pub fn token_lifetime(&self) -> u32 {
@@ -235,7 +247,26 @@ impl AsyncSecureChannel {
         }
     }
 
-    async fn renew_secure_channel(&self, send: Sender<OutgoingMessage>) -> Result<(), Error> {
+    /// Renew the security token now, without waiting for 3/4 of its lifetime to pass,
+    /// for example to rotate the channel keys.
+    pub async fn renew_security_token(&self) -> Result<(), Error> {
+        let Some(send) = self.request_send.load().as_deref().cloned() else {
+            return Err(Error::new(
+                StatusCode::BadNotConnected,
+                "Unable to renew the security token, transport is not connected",
+            ));
+        };
+        self.renew_secure_channel(send, true)
+            .instrument(debug_span!("Renewing security token"))
+            .await
+    }
+
+    /// Renew the security token if it is due, or always if `force` is set.
+    async fn renew_secure_channel(
+        &self,
+        send: Sender<OutgoingMessage>,
+        force: bool,
+    ) -> Result<(), Error> {
         // Grab the lock, then check again whether we should renew the secure channel,
         // this avoids renewing it multiple times if the client sends many requests in quick
         // succession.
@@ -261,7 +292,7 @@ impl AsyncSecureChannel {
             }
         }
 
-        let should_renew_security_token = {
+        let should_renew_security_token = force || {
             let secure_channel = trace_read_lock!(self.secure_channel);
             secure_channel.should_renew_security_token()
         };
@@ -306,7 +337,7 @@ impl AsyncSecureChannel {
         };
 
         if should_renew_security_token {
-            self.renew_secure_channel(send.clone())
+            self.renew_secure_channel(send.clone(), false)
                 .instrument(debug_span!("Renewing security token"))
                 .await?;
         }

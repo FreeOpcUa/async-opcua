@@ -52,7 +52,11 @@ impl<T: RsaSecurityPolicy + 'static> super::KeyExchange for RsaEncryptedKeyExcha
         self.local_nonce = local_nonce.to_vec();
     }
 
-    fn derive_keypair(&self, remote_nonce: &[u8]) -> Result<super::SymmetricKeyPair, Error> {
+    fn derive_keypair(
+        &self,
+        remote_nonce: &[u8],
+        _chain: &mut super::ChainedSecret,
+    ) -> Result<super::SymmetricKeyPair, Error> {
         let local_keys = self.derive_channel_keys(remote_nonce, &self.local_nonce);
         let remote_keys = self.derive_channel_keys(&self.local_nonce, remote_nonce);
         Ok(super::SymmetricKeyPair {
@@ -80,7 +84,10 @@ mod tests {
 
         fn make_secure_channel_keys(policy: SecurityPolicy, remote_nonce: &[u8]) -> SymmetricKeys {
             let exchange = policy.begin_key_exchange(SecureChannelRole::Client);
-            exchange.derive_keypair(remote_nonce).unwrap().local
+            exchange
+                .derive_keypair(remote_nonce, &mut Default::default())
+                .unwrap()
+                .local
         }
 
         // Create a security policy Basic128Rsa15 policy
@@ -171,7 +178,9 @@ mod tests {
         let mut exchange = RsaEncryptedKeyExchange::<Basic128Rsa15>::new();
         exchange.local_nonce = local_nonce.clone();
 
-        let keypair = exchange.derive_keypair(&remote_nonce).unwrap();
+        let keypair = exchange
+            .derive_keypair(&remote_nonce, &mut Default::default())
+            .unwrap();
 
         // Make the keys using the two nonce values
         let local_keys = keypair.local;

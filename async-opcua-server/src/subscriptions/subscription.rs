@@ -99,6 +99,9 @@ pub struct Subscription {
     max_keep_alive_counter: u32,
     priority: u8,
     monitored_items: HashMap<u32, MonitoredItem>,
+    /// Monitored items that are being created by node managers. These receive notifications,
+    /// but are not published, sampled or otherwise visible until the create call completes.
+    pending_monitored_items: HashMap<u32, MonitoredItem>,
     /// Monitored items that have seen notifications.
     notified_monitored_items: BTreeSet<u32>,
     /// Monitored items holding a value delayed by the sampling interval that is not due yet.
@@ -164,6 +167,7 @@ impl Subscription {
             max_keep_alive_counter: keep_alive_counter,
             priority,
             monitored_items: HashMap::new(),
+            pending_monitored_items: HashMap::new(),
             notified_monitored_items: BTreeSet::new(),
             skipped_value_monitored_items: HashSet::new(),
             // State variables
@@ -183,14 +187,16 @@ impl Subscription {
         }
     }
 
-    /// Get the number of monitored items in this subscription.
+    /// Get the number of monitored items in this subscription,
+    /// including any that are currently being created.
     pub fn len(&self) -> usize {
-        self.monitored_items.len()
+        self.monitored_items.len() + self.pending_monitored_items.len()
     }
 
-    /// Return whether the subscription has no monitored items.
+    /// Return whether the subscription has no monitored items,
+    /// including any that are currently being created.
     pub fn is_empty(&self) -> bool {
-        self.monitored_items.is_empty()
+        self.monitored_items.is_empty() && self.pending_monitored_items.is_empty()
     }
 
     pub(super) fn get_mut(&mut self, id: &u32) -> Option<&mut MonitoredItem> {
@@ -212,7 +218,11 @@ impl Subscription {
         self.monitored_items.values()
     }
 
+    /// Remove all active monitored items. Pending monitored items are dropped without being
+    /// returned, since node managers are still creating them. Cleaning those up is the
+    /// responsibility of the create call, see `PendingMonitoredItems`.
     pub(super) fn drain(&mut self) -> impl Iterator<Item = (u32, MonitoredItem)> + '_ {
+        self.pending_monitored_items.clear();
         self.monitored_items.drain()
     }
 
@@ -227,8 +237,19 @@ impl Subscription {
     }
 
     pub(super) fn insert(&mut self, id: u32, item: MonitoredItem) {
+        if item.has_skipped_value() {
+            self.skipped_value_monitored_items.insert(id);
+        }
         self.monitored_items.insert(id, item);
         self.notified_monitored_items.insert(id);
+    }
+
+    pub(super) fn insert_pending(&mut self, id: u32, item: MonitoredItem) {
+        self.pending_monitored_items.insert(id, item);
+    }
+
+    pub(super) fn remove_pending(&mut self, id: &u32) -> Option<MonitoredItem> {
+        self.pending_monitored_items.remove(id)
     }
 
     /// Notify the given monitored item of a new data value.
@@ -237,6 +258,9 @@ impl Subscription {
             if item.notify_data_value(value, now, false) {
                 self.notified_monitored_items.insert(*id);
             }
+        } else if let Some(item) = self.pending_monitored_items.get_mut(id) {
+            // Bookkeeping for pending items happens when they are inserted.
+            item.notify_data_value(value, now, false);
         }
     }
 
@@ -246,6 +270,8 @@ impl Subscription {
             if item.notify_event(event, type_tree) {
                 self.notified_monitored_items.insert(*id);
             }
+        } else if let Some(item) = self.pending_monitored_items.get_mut(id) {
+            item.notify_event(event, type_tree);
         }
     }
 

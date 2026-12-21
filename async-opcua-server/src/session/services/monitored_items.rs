@@ -209,6 +209,18 @@ pub(crate) async fn create_monitored_items(
             .collect()
     };
 
+    // Try to register the items immediately. If this fails the request is invalid, but
+    // we should generally have already checked that above.
+    // This returns a handle that if dropped before `finish` is called, removes the items.
+    let pending = match request.subscriptions.register_pending_monitored_items(
+        request.session_id,
+        request.request.subscription_id,
+        &items,
+    ) {
+        Ok(p) => p,
+        Err(e) => return service_fault!(request, e),
+    };
+
     struct CreateMonitoredItemsServiceCb;
 
     impl ServiceCb<CreateMonitoredItem> for CreateMonitoredItemsServiceCb {
@@ -238,57 +250,64 @@ pub(crate) async fn create_monitored_items(
         &node_managers,
         CreateMonitoredItemsServiceCb,
         |node, node_manager| {
-            node.status_code() == StatusCode::BadNodeIdUnknown
+            node.is_pending_node_manager()
                 && node_manager.owns_node(&node.item_to_monitor().node_id)
         },
     )
     .await;
 
-    let res = match request.subscriptions.create_monitored_items(
-        request.session_id,
-        request.request.subscription_id,
-        &items,
-    ) {
-        Ok(r) => r,
-        // Shouldn't happen, would be due to a race condition. If it does happen we're fine with failing.
-        Err(e) => {
-            let handles: Vec<_> = items
-                .iter()
-                .map(|i| {
-                    MonitoredItemRef::new(
-                        i.handle(),
-                        i.item_to_monitor().node_id.clone(),
-                        i.item_to_monitor().attribute_id,
-                    )
-                })
-                .collect();
-            struct CleanupCb;
-            impl ServiceCbRef<MonitoredItemRef> for CleanupCb {
-                async fn call(
-                    &self,
-                    items: &[&MonitoredItemRef],
-                    node_manager: &Arc<DynNodeManager>,
-                    context: RequestContext,
-                ) {
-                    node_manager
-                        .delete_monitored_items(&context, items)
-                        .instrument(
-                            debug_span!("DeleteMonitoredItems", node_manager = %node_manager.name()),
-                        )
-                        .await;
-                }
-            }
-            invoke_service_concurrently(
-                context,
-                &handles,
-                &node_managers,
-                CleanupCb,
-                |node, node_manager| node_manager.owns_node(node.node_id()),
-            )
-            .await;
+    let res = pending.finish(&items);
 
-            return service_fault!(request, e);
+    // If the user has deleted or transfered the subscription while the create was running
+    // the monitored items may no longer exist. If that's the case for any items,
+    // the node managers should be told.
+    let orphaned: Vec<_> = items
+        .iter()
+        .enumerate()
+        .filter(|(idx, i)| {
+            i.status_code().is_good()
+                && res
+                    .as_ref()
+                    .map_or(true, |r| !r[*idx].status_code.is_good())
+        })
+        .map(|(_, i)| {
+            MonitoredItemRef::new(
+                i.handle(),
+                i.item_to_monitor().node_id.clone(),
+                i.item_to_monitor().attribute_id,
+            )
+        })
+        .collect();
+    if !orphaned.is_empty() {
+        struct CleanupCb;
+        impl ServiceCbRef<MonitoredItemRef> for CleanupCb {
+            async fn call(
+                &self,
+                items: &[&MonitoredItemRef],
+                node_manager: &Arc<DynNodeManager>,
+                context: RequestContext,
+            ) {
+                node_manager
+                    .delete_monitored_items(&context, items)
+                    .instrument(
+                        debug_span!("DeleteMonitoredItems", node_manager = %node_manager.name()),
+                    )
+                    .await;
+            }
         }
+        invoke_service_concurrently(
+            context,
+            &orphaned,
+            &node_managers,
+            CleanupCb,
+            |node, node_manager| node_manager.owns_node(node.node_id()),
+        )
+        .await;
+    }
+
+    let res = match res {
+        Ok(r) => r,
+        Err(e) => return service_fault!(request, e),
     };
 
     Response {

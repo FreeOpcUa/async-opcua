@@ -282,6 +282,12 @@ impl CreateMonitoredItem {
     pub(crate) fn filter_res(&self) -> Option<&EventFilterResult> {
         self.filter_res.as_ref()
     }
+
+    /// Whether this item is going to be passed to node managers. Items that failed
+    /// validation before that point have a different status, and are never created.
+    pub(crate) fn is_pending_node_manager(&self) -> bool {
+        self.status_code == StatusCode::BadNodeIdUnknown
+    }
 }
 
 #[derive(Debug)]
@@ -323,8 +329,11 @@ pub(super) enum SamplingInterval {
 }
 
 impl MonitoredItem {
-    pub(super) fn new(request: &CreateMonitoredItem) -> Self {
-        let mut v = Self {
+    /// Create a monitored item that is not yet visible to the client, while node managers
+    /// are setting it up. It may receive notifications, but no initial value is enqueued
+    /// until it is finalized with [`MonitoredItem::finish_pending`].
+    pub(super) fn new_pending(request: &CreateMonitoredItem) -> Self {
+        Self {
             id: request.id,
             item_to_monitor: request.item_to_monitor.clone(),
             monitoring_mode: request.monitoring_mode,
@@ -342,12 +351,32 @@ impl MonitoredItem {
             queue_overflow: false,
             any_new_notification: false,
             eu_range: request.eu_range,
-        };
+        }
+    }
+
+    /// Finalize a pending monitored item once the node managers have accepted it,
+    /// applying any parameters the node managers revised.
+    ///
+    /// The initial value is only enqueued if the item received no notifications while
+    /// it was pending, since any such notification is at least as recent as the initial value.
+    pub(super) fn finish_pending(&mut self, request: &CreateMonitoredItem) {
+        self.sampling_interval = parse_sampling_interval(request.sampling_interval);
+        self.queue_size = request.queue_size;
+        self.trim_queue();
+        if self.notification_queue.is_empty()
+            && self.last_data_value.is_none()
+            && self.sample_skipped_data_value.is_none()
+        {
+            self.enqueue_initial_value(request.initial_value.as_ref());
+        }
+    }
+
+    fn enqueue_initial_value(&mut self, initial_value: Option<&DataValue>) {
         let now = DateTime::now();
-        if let Some(val) = request.initial_value.as_ref() {
-            v.notify_data_value(val.clone(), &now, true);
+        if let Some(val) = initial_value {
+            self.notify_data_value(val.clone(), &now, true);
         } else {
-            v.notify_data_value(
+            self.notify_data_value(
                 DataValue {
                     value: Some(Variant::Empty),
                     status: Some(StatusCode::BadWaitingForInitialData),
@@ -360,7 +389,6 @@ impl MonitoredItem {
                 true,
             );
         }
-        v
     }
 
     /// Modifies the existing item with the values of the modify request. On success, the result
@@ -390,7 +418,12 @@ impl MonitoredItem {
         self.client_handle = request.requested_parameters.client_handle;
         self.discard_oldest = request.requested_parameters.discard_oldest;
 
-        // Shrink / grow the notification queue to the new threshold
+        self.trim_queue();
+        (filter_res, StatusCode::Good)
+    }
+
+    /// Shrink the notification queue to the current queue size.
+    fn trim_queue(&mut self) {
         if self.notification_queue.len() > self.queue_size {
             // Discard old notifications
             let discard = self.notification_queue.len() - self.queue_size;
@@ -404,7 +437,6 @@ impl MonitoredItem {
             // Shrink the queue
             self.notification_queue.shrink_to_fit();
         }
-        (filter_res, StatusCode::Good)
     }
 
     fn filter_by_sampling_interval(

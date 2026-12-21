@@ -1409,3 +1409,108 @@ async fn monitor_unknown_node() {
     assert_eq!(res[0].result.status_code, StatusCode::BadNodeIdUnknown);
     assert_eq!(res[1].result.status_code, StatusCode::BadNodeIdUnknown);
 }
+
+/// Notifications emitted by a node manager while it is creating a monitored item must reach the
+/// client. They supersede the initial value read during the create call.
+#[tokio::test]
+async fn notification_during_create_monitored_items_is_delivered() {
+    let (tester, nm, session) = setup().await;
+    let id = nm.inner().next_node_id();
+    nm.inner().add_node(
+        nm.address_space(),
+        tester.handle.type_tree(),
+        VariableBuilder::new(&id, "NotifyOnCreate", "NotifyOnCreate")
+            .value(0)
+            .data_type(DataTypeId::Int32)
+            .access_level(AccessLevel::CURRENT_READ)
+            .user_access_level(AccessLevel::CURRENT_READ)
+            .build()
+            .into(),
+        &ObjectId::ObjectsFolder.into(),
+        &ReferenceTypeId::Organizes.into(),
+        Some(&VariableTypeId::BaseDataVariableType.into()),
+        Vec::new(),
+    );
+    *nm.inner().issues().notify_on_create.lock() = Some(Variant::from(42i32));
+
+    let (notifs, mut data, _) = ChannelNotifications::new();
+    let sub_id = session
+        .create_subscription(Duration::from_millis(100), 100, 20, 1000, 0, true, notifs)
+        .await
+        .unwrap();
+    let res = session
+        .create_monitored_items(sub_id, TimestampsToReturn::Both, vec![id.clone().into()])
+        .await
+        .unwrap();
+    assert_eq!(res[0].result.status_code, StatusCode::Good);
+
+    let (_, value) = timeout(Duration::from_secs(2), data.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(value.value, Some(Variant::from(42i32)));
+
+    // The superseded initial value is not delivered after the notification.
+    assert!(timeout(Duration::from_millis(300), data.recv())
+        .await
+        .is_err());
+}
+
+/// Deleting a subscription while node managers are still creating monitored items in it must
+/// not leave the items behind, neither in the subscription cache nor in the node managers.
+#[tokio::test]
+async fn subscription_deleted_during_create_monitored_items() {
+    let (tester, nm, session) = setup().await;
+    let id = nm.inner().next_node_id();
+    nm.inner().add_node(
+        nm.address_space(),
+        tester.handle.type_tree(),
+        VariableBuilder::new(&id, "SlowCreate", "SlowCreate")
+            .value(0)
+            .data_type(DataTypeId::Int32)
+            .access_level(AccessLevel::CURRENT_READ)
+            .user_access_level(AccessLevel::CURRENT_READ)
+            .build()
+            .into(),
+        &ObjectId::ObjectsFolder.into(),
+        &ReferenceTypeId::Organizes.into(),
+        Some(&VariableTypeId::BaseDataVariableType.into()),
+        Vec::new(),
+    );
+    // Node manager create calls block until the gate is opened.
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    *nm.inner().issues().create_gate.lock() = Some(gate.clone());
+
+    let (notifs, _data, _) = ChannelNotifications::new();
+    let sub_id = session
+        .create_subscription(Duration::from_millis(100), 100, 20, 1000, 0, true, notifs)
+        .await
+        .unwrap();
+
+    let create = session.create_monitored_items(
+        sub_id,
+        TimestampsToReturn::Both,
+        vec![id.clone().into()],
+    );
+    let delete = async {
+        // The item is registered as pending before the node manager is called, and the node
+        // manager cannot finish until the gate is opened, so the delete is guaranteed to happen
+        // while the item is pending.
+        timeout(Duration::from_secs(2), async {
+            while notified_items(&tester.handle, &id) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let res = session.delete_subscription(sub_id).await;
+        gate.add_permits(1);
+        res
+    };
+    let (create_res, delete_res) = tokio::join!(create, delete);
+    assert!(delete_res.is_ok());
+    assert!(create_res.is_err());
+
+    assert_eq!(notified_items(&tester.handle, &id), 0);
+    assert!(nm.inner().deleted_monitored_items().contains(&id));
+}

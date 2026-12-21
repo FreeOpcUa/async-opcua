@@ -249,7 +249,37 @@ impl SessionSubscriptions {
         })
     }
 
-    pub(super) fn create_monitored_items(
+    /// Register pending monitored items for every request that is going to be passed
+    /// to node managers. Returns the handles of the registered items.
+    pub(super) fn register_pending_monitored_items(
+        &mut self,
+        subscription_id: u32,
+        requests: &[CreateMonitoredItem],
+    ) -> Result<Vec<MonitoredItemHandle>, StatusCode> {
+        let Some(sub) = self.subscriptions.get_mut(&subscription_id) else {
+            return Err(StatusCode::BadSubscriptionIdInvalid);
+        };
+
+        let mut handles = Vec::new();
+        for item in requests {
+            if !item.is_pending_node_manager() {
+                continue;
+            }
+            sub.insert_pending(
+                item.handle().monitored_item_id,
+                MonitoredItem::new_pending(item),
+            );
+            handles.push(item.handle());
+        }
+        Ok(handles)
+    }
+
+    /// Finish creating pending monitored items. Successful items are activated,
+    /// failed items are removed.
+    ///
+    /// If a successful item is no longer pending, because its subscription expired while
+    /// node managers were creating it, its result is set to `BadSubscriptionIdInvalid`.
+    pub(super) fn finish_pending_monitored_items(
         &mut self,
         subscription_id: u32,
         requests: &[CreateMonitoredItem],
@@ -264,28 +294,47 @@ impl SessionSubscriptions {
                 .filter_res()
                 .map(|r| ExtensionObject::from_message(r.clone()))
                 .unwrap_or_else(ExtensionObject::null);
-            if item.status_code().is_good() {
-                let new_item = MonitoredItem::new(item);
-                results.push(MonitoredItemCreateResult {
-                    status_code: StatusCode::Good,
-                    monitored_item_id: new_item.id(),
-                    revised_sampling_interval: new_item.sampling_interval(),
-                    revised_queue_size: new_item.queue_size() as u32,
-                    filter_result,
-                });
-                sub.insert(new_item.id(), new_item);
-            } else {
-                results.push(MonitoredItemCreateResult {
-                    status_code: item.status_code(),
-                    monitored_item_id: 0,
-                    revised_sampling_interval: item.sampling_interval(),
-                    revised_queue_size: item.queue_size() as u32,
-                    filter_result,
-                });
-            }
+            let pending = sub.remove_pending(&item.handle().monitored_item_id);
+            let status = match pending {
+                Some(mut new_item) if item.status_code().is_good() => {
+                    new_item.finish_pending(item);
+                    results.push(MonitoredItemCreateResult {
+                        status_code: StatusCode::Good,
+                        monitored_item_id: new_item.id(),
+                        revised_sampling_interval: new_item.sampling_interval(),
+                        revised_queue_size: new_item.queue_size() as u32,
+                        filter_result,
+                    });
+                    sub.insert(new_item.id(), new_item);
+                    continue;
+                }
+                None if item.status_code().is_good() => StatusCode::BadSubscriptionIdInvalid,
+                _ => item.status_code(),
+            };
+            results.push(MonitoredItemCreateResult {
+                status_code: status,
+                monitored_item_id: 0,
+                revised_sampling_interval: item.sampling_interval(),
+                revised_queue_size: item.queue_size() as u32,
+                filter_result,
+            });
         }
 
         Ok(results)
+    }
+
+    /// Remove pending monitored items without creating them.
+    pub(super) fn remove_pending_monitored_items(
+        &mut self,
+        subscription_id: u32,
+        handles: &[MonitoredItemHandle],
+    ) {
+        let Some(sub) = self.subscriptions.get_mut(&subscription_id) else {
+            return;
+        };
+        for handle in handles {
+            sub.remove_pending(&handle.monitored_item_id);
+        }
     }
 
     pub(super) fn modify_monitored_items(

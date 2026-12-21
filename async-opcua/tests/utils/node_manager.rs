@@ -218,13 +218,15 @@ impl InMemoryNodeManagerImpl for TestNodeManagerImpl {
 
         let notify = self.issues.notify_on_create.lock().clone();
         if let Some(value) = notify {
-            context.subscriptions.notify_data_change(items.iter().map(|i| {
-                (
-                    DataValue::new_now(value.clone()),
-                    &i.item_to_monitor().node_id,
-                    AttributeId::Value,
-                )
-            }));
+            context
+                .subscriptions
+                .notify_data_change(items.iter().map(|i| {
+                    (
+                        DataValue::new_now(value.clone()),
+                        &i.item_to_monitor().node_id,
+                        AttributeId::Value,
+                    )
+                }));
         }
 
         let gate = self.issues.create_gate.lock().clone();

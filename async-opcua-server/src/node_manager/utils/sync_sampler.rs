@@ -176,8 +176,7 @@ impl SyncSampler {
         let mut tick = tokio::time::interval(interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            tick.tick().await;
-            let now = Instant::now();
+            let now = tick.tick().await.into_std();
             let mut samplers = samplers.lock();
             let values = samplers
                 .iter_mut()

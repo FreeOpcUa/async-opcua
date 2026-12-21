@@ -1487,11 +1487,8 @@ async fn subscription_deleted_during_create_monitored_items() {
         .await
         .unwrap();
 
-    let create = session.create_monitored_items(
-        sub_id,
-        TimestampsToReturn::Both,
-        vec![id.clone().into()],
-    );
+    let create =
+        session.create_monitored_items(sub_id, TimestampsToReturn::Both, vec![id.clone().into()]);
     let delete = async {
         // The item is registered as pending before the node manager is called, and the node
         // manager cannot finish until the gate is opened, so the delete is guaranteed to happen

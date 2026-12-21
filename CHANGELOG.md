@@ -1,6 +1,30 @@
 # Changelog
 
-## 0.20.0
+## 0.20.1 - 2026-12-21
+
+Minor release which fixes some bugs in the 0.20 release.
+
+### Client
+
+#### Fixed
+
+ - Avoid queueing acknowledgements or registering receipts for notifications received for unknown subscriptions.
+
+### Common
+
+#### Fixed
+
+ - Fix parsing of `ExpandedNodeId`'s, and fix a potential panic when parsing malformed `NodeId`'s.
+
+### Server
+
+#### Fixed
+
+ - Fix cleanup of monitored items for dead or removed subscriptions.
+ - Fix a potential race condition causing notifications to be lost when creating monitored items and immediately publishing notifications before the items have time to land in the server subscription cache.
+ - Use the exact tick time when sampling from subscriptions, instead of a timestamp slightly later.
+
+## 0.20.0 - 2026-12-18
 
 A large release with numerous security fixes and a few functional improvements. This contains a huge number of bug fixes, several of which are security sensitive, so updating is highly recommended.
 

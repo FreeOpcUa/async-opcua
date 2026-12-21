@@ -1,6 +1,6 @@
 [package]
 name = "async-opcua-macros"
-version = "0.20.0"
+version = "0.20.1"
 description = "OPC UA support proc macros"
 authors = ["Einar Omang <einar@omang.com>"]
 repository = "https://github.com/freeopcua/async-opcua"

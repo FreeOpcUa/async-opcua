@@ -3,6 +3,7 @@ use std::{path::PathBuf, sync::Arc};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
+use crate::node_manager::MethodDeclarations;
 use crate::{constants, node_manager::TypeTreeForUser};
 use opcua_core::config::Config;
 use opcua_crypto::SecurityPolicy;
@@ -24,6 +25,7 @@ pub struct ServerBuilder {
     pub(crate) type_loaders: TypeLoaderCollection,
     pub(crate) token: CancellationToken,
     pub(crate) build_info: BuildInfo,
+    pub(crate) method_declarations: Option<Arc<dyn MethodDeclarations>>,
 }
 
 impl Default for ServerBuilder {
@@ -36,6 +38,7 @@ impl Default for ServerBuilder {
             type_tree_getter: None,
             build_info: BuildInfo::default(),
             type_loaders: TypeLoaderCollection::new(),
+            method_declarations: None,
         };
         #[cfg(feature = "generated-address-space")]
         {
@@ -284,6 +287,14 @@ impl ServerBuilder {
     /// during browse, etc. This only lets you use the custom type tree for each individual user.
     pub fn with_type_tree_getter(mut self, type_tree_getter: Arc<dyn TypeTreeForUser>) -> Self {
         self.type_tree_getter = Some(type_tree_getter);
+        self
+    }
+
+    /// Set the application's answer to a Call by the Method of a type (OPC
+    /// 10000-4 5.12.2.2), asked by the Call service before it routes each
+    /// call. Unset, every call is routed as it is.
+    pub fn method_declarations(mut self, method_declarations: Arc<dyn MethodDeclarations>) -> Self {
+        self.method_declarations = Some(method_declarations);
         self
     }
 

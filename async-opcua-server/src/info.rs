@@ -13,6 +13,7 @@ use tracing::{debug, error, warn};
 
 use crate::authenticator::{user_pass_security_policy_id, Password};
 use crate::diagnostics::{ServerDiagnostics, ServerDiagnosticsSummary};
+use crate::node_manager::MethodDeclarations;
 use crate::node_manager::TypeTreeForUser;
 use opcua_core::comms::url::{hostname_from_url, url_matches_except_host};
 use opcua_core::handle::AtomicHandle;
@@ -90,6 +91,10 @@ pub struct ServerInfo {
     pub type_loaders: RwLock<TypeLoaderCollection>,
     /// Current server diagnostics.
     pub diagnostics: ServerDiagnostics,
+    /// The application's answer to a Call by the Method of a type, asked by
+    /// the Call service before it routes each call; `None`: every call is
+    /// routed as it is.
+    pub method_declarations: Option<Arc<dyn MethodDeclarations>>,
 }
 
 impl ServerInfo {

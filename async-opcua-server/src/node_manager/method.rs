@@ -62,6 +62,12 @@ impl MethodCall {
         &self.method_id
     }
 
+    /// Set the ID of the method to call: the Method of the instance that a
+    /// [`MethodDeclarations`] gave for this call.
+    pub(crate) fn set_method_id(&mut self, method_id: NodeId) {
+        self.method_id = method_id;
+    }
+
     /// Get the ID of the object the method is a part of.
     pub fn object_id(&self) -> &NodeId {
         &self.object_id
@@ -82,6 +88,22 @@ impl MethodCall {
     pub fn set_diagnostic_info(&mut self, diagnostic_info: DiagnosticInfo) {
         self.diagnostic_info = Some(diagnostic_info);
     }
+}
+
+/// The application's answer to a Call by the Method of a type.
+///
+/// OPC 10000-4 5.12.2.2: the MethodId of a Call may be the Method of the
+/// Object (the instance) or the Method of its ObjectType, or of a super type
+/// of that ObjectType, that defines it; permissions are verified on the
+/// Method of the instance. The Call service asks this before it routes a
+/// call: for the ObjectId `object_id` and the MethodId `method_id` of the
+/// call, [`MethodDeclarations::instance_method`] answers the NodeId of the
+/// Method of the instance that the call means, and the call then goes on as a
+/// call by that Method. `None` leaves the call as it is.
+pub trait MethodDeclarations: Send + Sync {
+    /// The Method of the instance for a call on `object_id` by `method_id`,
+    /// or `None` to leave the call as it is.
+    fn instance_method(&self, object_id: &NodeId, method_id: &NodeId) -> Option<NodeId>;
 }
 
 impl IntoResult for MethodCall {

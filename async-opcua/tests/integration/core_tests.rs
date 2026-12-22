@@ -17,7 +17,7 @@ use opcua::{
         UARequest,
     },
     core::comms::tcp_codec::{Message, TcpCodec},
-    core::comms::tcp_types::MIN_CHUNK_SIZE,
+    core::comms::tcp_types::{HelloMessage, MIN_CHUNK_SIZE},
     core::config::Config,
     crypto::{
         ApplicationCertificateKind, CertificateStore, CertificateUsage,
@@ -25,7 +25,7 @@ use opcua::{
     },
     types::{
         ApplicationDescription, ApplicationType, DecodingOptions, MessageSecurityMode, NodeId,
-        ReadValueId, StatusCode, TimestampsToReturn, VariableId, Variant,
+        ReadValueId, SimpleBinaryEncodable, StatusCode, TimestampsToReturn, VariableId, Variant,
     },
 };
 use opcua_client::{
@@ -44,7 +44,7 @@ use opcua_types::{
     ByteString, EndpointDescription, Error, UAString, UserTokenPolicy, UserTokenType,
 };
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::Notify,
 };
@@ -1747,4 +1747,59 @@ async fn second_issue_on_an_open_channel_is_rejected() {
         res.map_err(|e| e.status()).err(),
         Some(StatusCode::BadTcpSecureChannelUnknown)
     );
+}
+
+/// Read from `stream` until the codec has a whole message.
+async fn read_message(
+    stream: &mut TcpStream,
+    codec: &mut TcpCodec,
+    bytes: &mut BytesMut,
+) -> Message {
+    loop {
+        if let Some(message) = codec.decode(bytes).unwrap() {
+            return message;
+        }
+        let read = stream.read_buf(bytes).await.unwrap();
+        assert!(
+            read > 0,
+            "the server closed the connection without a message"
+        );
+    }
+}
+
+/// OPC 10000-6 7.1.2: the ReceiveBufferSize of the Acknowledge is the largest MessageChunk the
+/// server receives. A chunk whose header states more than that is refused with
+/// Bad_TcpMessageTooLarge as soon as the header is there, and the connection is closed.
+#[tokio::test]
+async fn chunk_above_the_receive_buffer_size_is_refused() {
+    let tester = Tester::new(test_server(), false).await;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut stream = TcpStream::connect(tester.addr).await.unwrap();
+        let mut codec = TcpCodec::new(DecodingOptions::default());
+        let mut bytes = BytesMut::with_capacity(1024);
+
+        let hello = HelloMessage::new(&tester.endpoint(), 65535, 65535, 0, 0);
+        stream.write_all(&hello.encode_to_vec()).await.unwrap();
+        let Message::Acknowledge(acknowledge) =
+            read_message(&mut stream, &mut codec, &mut bytes).await
+        else {
+            panic!("Expected an acknowledge");
+        };
+
+        // Only the header of a chunk, stating one byte more than the server receives.
+        let mut header = b"MSGF".to_vec();
+        header.extend_from_slice(&(acknowledge.receive_buffer_size + 1).to_le_bytes());
+        stream.write_all(&header).await.unwrap();
+
+        let Message::Error(error) = read_message(&mut stream, &mut codec, &mut bytes).await else {
+            panic!("Expected an error");
+        };
+        assert_eq!(error.error, StatusCode::BadTcpMessageTooLarge);
+
+        // Nothing follows the error.
+        assert_eq!(stream.read_buf(&mut bytes).await.unwrap(), 0);
+    })
+    .await
+    .expect("the server did not refuse the chunk");
 }

@@ -11,7 +11,7 @@ use opcua_core::{
         message_chunk_info::ChunkInfo,
         secure_channel::SecureChannel,
         sequence_number::SequenceNumberHandle,
-        tcp_codec::{Message, TcpCodec},
+        tcp_codec::{error_status, Message, TcpCodec},
         tcp_types::{AcknowledgeMessage, ErrorMessage},
     },
     RequestMessage, ResponseMessage,
@@ -45,6 +45,9 @@ pub(crate) struct TcpTransport {
     /// Sequence number of the last chunk received, or 0 if there is none.
     /// Authenticated encryption builds each chunk's initialization vector from this.
     last_received_sequence_number: u32,
+    // A received message was refused at the bound; from then on only the
+    // Error is written and nothing more is read.
+    receive_refused: bool,
 }
 
 enum TransportState {
@@ -104,7 +107,11 @@ impl TcpConnector {
         decoding_options: DecodingOptions,
     ) -> Self {
         let (read, write) = tokio::io::split(stream);
-        let read = FramedRead::new(read, TcpCodec::new(decoding_options.clone()));
+        // Until the Acknowledge the largest chunk the server receives is its receive
+        // buffer size.
+        let mut codec = TcpCodec::new(decoding_options.clone());
+        codec.set_max_chunk_size(config.receive_buffer_size);
+        let read = FramedRead::new(read, codec);
         TcpConnector {
             read,
             write,
@@ -136,6 +143,10 @@ impl TcpConnector {
                 StatusCode::BadCommunicationError,
                 &format!("Expected a hello message, got {bad_msg:?} instead"),
             )),
+            // A message above the bound is refused with Bad_TcpMessageTooLarge.
+            Some(Err(e)) if error_status(&e) == Some(StatusCode::BadTcpMessageTooLarge) => Err(
+                ErrorMessage::new(StatusCode::BadTcpMessageTooLarge, &e.to_string()),
+            ),
             Some(Err(communication_err)) => Err(ErrorMessage::new(
                 StatusCode::BadCommunicationError,
                 &format!(
@@ -200,6 +211,10 @@ impl TcpConnector {
             acknowledge.max_message_size as usize,
             acknowledge.max_chunk_count as usize,
         );
+        // From now on it is the ReceiveBufferSize the Acknowledge states.
+        self.read
+            .decoder_mut()
+            .set_max_chunk_size(acknowledge.receive_buffer_size as usize);
 
         let mut buf =
             Vec::with_capacity(opcua_types::SimpleBinaryEncodable::byte_len(&acknowledge));
@@ -244,6 +259,12 @@ impl Connector for TcpConnector {
         if opcua_types::SimpleBinaryEncodable::encode(&err, &mut buf).is_ok() {
             let _ = self.write.write_all(&buf).await;
         }
+        // After a refusal at the bound the write side is shut down after the
+        // Error, so that the client receives it before the connection ends (a
+        // socket closed with unread bytes sends a reset).
+        if err.error == StatusCode::BadTcpMessageTooLarge {
+            let _ = self.write.shutdown().await;
+        }
 
         Err(err.error)
     }
@@ -264,6 +285,7 @@ impl TcpTransport {
             last_received_sequence_number: 0,
             client_protocol_version: 0,
             send_buffer,
+            receive_refused: false,
         }
     }
 
@@ -324,6 +346,24 @@ impl TcpTransport {
             }
         }
 
+        // After a refusal at the bound only the Error is written, then the
+        // connection is closed; nothing more is read.
+        if self.receive_refused {
+            if !self.send_buffer.can_read() {
+                // The write side is shut down after the Error, so that the
+                // client receives it before the connection ends: a socket
+                // closed with unread bytes sends a reset, and the client
+                // would lose the Error.
+                let _ = self.write.shutdown().await;
+                return TransportPollResult::Closed;
+            }
+            if let Err(e) = self.send_buffer.read_into_async(&mut self.write).await {
+                error!("write bytes task failed: {}", e);
+                return TransportPollResult::Closed;
+            }
+            return TransportPollResult::OutgoingMessageSent;
+        }
+
         // If there is something in the send buffer, write to the stream.
         // If not, wait for outgoing messages.
         // Either way, listen to incoming messages while we do this.
@@ -373,6 +413,13 @@ impl TcpTransport {
                     }
                 }
             },
+            // A message above the bound is refused with Bad_TcpMessageTooLarge,
+            // and nothing more is read.
+            Err(err) if error_status(&err) == Some(StatusCode::BadTcpMessageTooLarge) => {
+                error!("Refused a received message: {}", err);
+                self.receive_refused = true;
+                TransportPollResult::Error(StatusCode::BadTcpMessageTooLarge)
+            }
             Err(err) => {
                 error!("Error reading from stream {:?}", err);
                 TransportPollResult::Error(StatusCode::BadConnectionClosed)

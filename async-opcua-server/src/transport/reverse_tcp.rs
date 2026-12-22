@@ -59,7 +59,11 @@ impl ReverseTcpConnector {
         })?;
 
         let (read_half, mut write_half) = tokio::io::split(stream);
-        let read = FramedRead::new(read_half, TcpCodec::new(self.decoding_options.clone()));
+        // Until the Acknowledge the largest chunk the server receives is its receive
+        // buffer size.
+        let mut codec = TcpCodec::new(self.decoding_options.clone());
+        codec.set_max_chunk_size(self.config.receive_buffer_size);
+        let read = FramedRead::new(read_half, codec);
 
         let reverse_hello =
             ReverseHelloMessage::new(self.server_uri.as_ref(), self.endpoint_url.as_ref());

@@ -5,7 +5,7 @@ use opcua_core::{
     comms::{
         buffer::SendBuffer,
         secure_channel::SecureChannel,
-        tcp_codec::{Message, TcpCodec},
+        tcp_codec::{error_status, Message, TcpCodec},
         tcp_types::{AcknowledgeMessage, HelloMessage, ReverseHelloMessage, MIN_CHUNK_SIZE},
     },
     sync::RwLock,
@@ -109,6 +109,11 @@ where
             config.max_chunk_count,
         );
         tracing::trace!("Send hello message: {hello:?}");
+        // Until the Acknowledge the largest chunk the client receives is the receive
+        // buffer size it states in the Hello.
+        reader
+            .decoder_mut()
+            .set_max_chunk_size(config.recv_buffer_size);
 
         writer
             .write_all(&opcua_types::SimpleBinaryEncodable::encode_to_vec(&hello))
@@ -130,6 +135,11 @@ where
             Some(Ok(Message::Acknowledge(ack))) => {
                 validate_acknowledge(&hello, &ack)?;
                 tracing::trace!("Received acknowledgement: {:?}", ack);
+                // From now on it is the SendBufferSize the Acknowledge states, which is
+                // never above what the client asked for.
+                reader
+                    .decoder_mut()
+                    .set_max_chunk_size(negotiated_receive_buffer_size(&ack, config));
                 Ok(ack)
             }
             other => {
@@ -210,7 +220,7 @@ where
                 channel,
                 outgoing_recv,
                 config.max_chunk_count,
-                ack.send_buffer_size.min(config.recv_buffer_size as u32) as usize,
+                negotiated_receive_buffer_size(&ack, &config),
                 config.max_message_size,
             ),
             read: connection.reader,
@@ -263,7 +273,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StreamTransport<R, W> {
             }
             Err(err) => {
                 error!("Error reading from stream {}", err);
-                TransportPollResult::Closed(StatusCode::BadConnectionClosed)
+                // A message refused for the size its header states closes the transport
+                // with that status.
+                TransportPollResult::Closed(
+                    error_status(&err).unwrap_or(StatusCode::BadConnectionClosed),
+                )
             }
         }
     }
@@ -407,6 +421,15 @@ pub async fn wait_for_reverse_hello<R: AsyncRead + Unpin>(
     }
 }
 
+/// The largest chunk the client receives once the connection is negotiated: the
+/// SendBufferSize of the Acknowledge, never above the client's own receive buffer size.
+fn negotiated_receive_buffer_size(
+    ack: &AcknowledgeMessage,
+    config: &TransportConfiguration,
+) -> usize {
+    ack.send_buffer_size.min(config.recv_buffer_size as u32) as usize
+}
+
 fn validate_acknowledge(hello: &HelloMessage, ack: &AcknowledgeMessage) -> Result<(), Error> {
     if ack.protocol_version > hello.protocol_version {
         return Err(Error::new(
@@ -462,4 +485,146 @@ fn validate_acknowledge(hello: &HelloMessage, ack: &AcknowledgeMessage) -> Resul
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Mutex, time::Duration};
+
+    use arc_swap::ArcSwap;
+    use opcua_crypto::{CertificateStore, CertificateStoreConfig, SecureChannelRole};
+    use opcua_types::{ContextOwned, NodeId, SimpleBinaryEncodable};
+    use tokio::io::{AsyncReadExt, DuplexStream, ReadHalf, WriteHalf};
+
+    use super::*;
+
+    /// The receive buffer size of the client under test.
+    const RECV_BUFFER_SIZE: usize = 16384;
+
+    fn config() -> TransportConfiguration {
+        TransportConfiguration {
+            send_buffer_size: 65535,
+            recv_buffer_size: RECV_BUFFER_SIZE,
+            max_message_size: 0,
+            max_chunk_count: 0,
+        }
+    }
+
+    fn channel_state() -> Arc<SecureChannelState> {
+        let store = Arc::new(CertificateStore::new(
+            std::path::Path::new("/nonexistent/stream-transport-test"),
+            CertificateStoreConfig::default(),
+        ));
+        let channel = Arc::new(RwLock::new(SecureChannel::new(
+            store,
+            SecureChannelRole::Client,
+            Arc::new(RwLock::new(ContextOwned::default())),
+        )));
+        Arc::new(SecureChannelState::new(
+            false,
+            channel,
+            Arc::new(ArcSwap::from_pointee(NodeId::null())),
+        ))
+    }
+
+    /// The header of a chunk that states `size` bytes, and nothing after it.
+    fn chunk_header(size: u32) -> Vec<u8> {
+        let mut header = b"MSGF".to_vec();
+        header.extend_from_slice(&size.to_le_bytes());
+        header
+    }
+
+    /// Connect a client transport over an in-memory stream. Returns the future of the
+    /// connection attempt, the server's end of the stream, and the sender of outgoing
+    /// requests, which the test keeps so that the transport stays open.
+    fn connect() -> (
+        impl Future<
+            Output = Result<
+                StreamTransport<ReadHalf<DuplexStream>, WriteHalf<DuplexStream>>,
+                Error,
+            >,
+        >,
+        DuplexStream,
+        tokio::sync::mpsc::Sender<OutgoingMessage>,
+    ) {
+        let (client, server) = tokio::io::duplex(1024 * 1024);
+        let client = Mutex::new(Some(client));
+        let connector = StreamConnector::new(
+            move |endpoint_url: String, decoding_options: DecodingOptions| {
+                let (reader, writer) = tokio::io::split(client.lock().unwrap().take().unwrap());
+                std::future::ready(Ok(StreamConnection::new(
+                    FramedRead::new(reader, TcpCodec::new(decoding_options)),
+                    writer,
+                    endpoint_url,
+                )))
+            },
+            "opc.tcp://test".to_owned(),
+        );
+        let (sender, outgoing) = tokio::sync::mpsc::channel(1);
+        let attempt = async move { connector.connect(channel_state(), outgoing, config()).await };
+        (attempt, server, sender)
+    }
+
+    /// Read the client's Hello on the server's end of the stream.
+    async fn read_hello(server: &mut DuplexStream) {
+        let mut header = [0u8; 8];
+        server.read_exact(&mut header).await.unwrap();
+        assert_eq!(&header[0..4], b"HELF");
+        let size = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+        let mut rest = vec![0u8; size - 8];
+        server.read_exact(&mut rest).await.unwrap();
+    }
+
+    /// OPC 10000-6 7.1.2: the client receives no chunk larger than the buffer size that was
+    /// negotiated. A chunk whose header states more closes the transport with
+    /// Bad_TcpMessageTooLarge as soon as the header is there.
+    #[tokio::test]
+    async fn chunk_above_the_negotiated_size_closes_the_transport() {
+        let (attempt, mut server, _requests) = connect();
+        // The server states a SendBufferSize below what the client asked for.
+        let negotiated = 8192;
+        let serve = async {
+            read_hello(&mut server).await;
+            let ack = AcknowledgeMessage::new(0, 65535, negotiated, 0, 0);
+            server.write_all(&ack.encode_to_vec()).await.unwrap();
+            // Only the header of a chunk, stating one byte more than was negotiated.
+            server
+                .write_all(&chunk_header(negotiated + 1))
+                .await
+                .unwrap();
+        };
+        let (transport, ()) = tokio::join!(attempt, serve);
+        let mut transport = transport.unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(10), transport.poll())
+            .await
+            .expect("the client waited for the rest of the chunk");
+        assert!(
+            matches!(
+                result,
+                TransportPollResult::Closed(StatusCode::BadTcpMessageTooLarge)
+            ),
+            "the transport was not closed for the size of the chunk"
+        );
+    }
+
+    /// Before the Acknowledge the bound is the receive buffer size of the Hello: a message
+    /// whose header states more ends the connection attempt.
+    #[tokio::test]
+    async fn message_above_the_receive_buffer_size_fails_the_hello() {
+        let (attempt, mut server, _requests) = connect();
+        let serve = async {
+            read_hello(&mut server).await;
+            server
+                .write_all(&chunk_header(RECV_BUFFER_SIZE as u32 + 1))
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(attempt, serve)
+        })
+        .await
+        .expect("the client waited for the rest of the message");
+        assert!(result.is_err());
+    }
 }

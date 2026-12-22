@@ -163,6 +163,7 @@ impl TryFrom<&NodeId> for VariantScalarTypeId {
 
         Ok(match type_id {
             DataTypeId::Boolean => Self::Boolean,
+            DataTypeId::SByte => Self::SByte,
             DataTypeId::Byte => Self::Byte,
             DataTypeId::Int16 => Self::Int16,
             DataTypeId::UInt16 => Self::UInt16,
@@ -182,6 +183,7 @@ impl TryFrom<&NodeId> for VariantScalarTypeId {
             DataTypeId::StatusCode => Self::StatusCode,
             DataTypeId::QualifiedName => Self::QualifiedName,
             DataTypeId::LocalizedText => Self::LocalizedText,
+            DataTypeId::Structure => Self::ExtensionObject,
             DataTypeId::DataValue => Self::DataValue,
             DataTypeId::BaseDataType => Self::Variant,
             DataTypeId::DiagnosticInfo => Self::DiagnosticInfo,

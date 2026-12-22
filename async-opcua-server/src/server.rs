@@ -186,6 +186,7 @@ impl Server {
                 enabled: config.diagnostics,
                 ..Default::default()
             },
+            method_declarations: builder.method_declarations,
         };
 
         let info = Arc::new(info);

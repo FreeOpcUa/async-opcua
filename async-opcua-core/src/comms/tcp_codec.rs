@@ -167,7 +167,14 @@ impl TcpCodec {
 #[cfg(test)]
 mod tests {
     use bytes::BytesMut;
-    use tokio_util::codec::Decoder;
+    use opcua_crypto::SecurityPolicy;
+    use opcua_types::MessageSecurityMode;
+    use tokio_util::codec::{Decoder, Encoder};
+
+    use crate::comms::{
+        message_chunk::{MessageChunkType, MessageIsFinalType},
+        secure_channel::SecureChannel,
+    };
 
     use super::*;
 
@@ -182,7 +189,14 @@ mod tests {
     fn rejects_frame_shorter_than_header() {
         let mut codec = TcpCodec::new(DecodingOptions::default());
         let mut buf = frame(b"MSGF", (MESSAGE_HEADER_LEN - 1) as u32);
-        assert!(codec.decode(&mut buf).is_err());
+        let err = codec.decode(&mut buf).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            io::Error::from(StatusCode::BadDecodingError).to_string()
+        );
+
+        let mut zero_buf = frame(b"HELF", 0);
+        assert!(codec.decode(&mut zero_buf).is_err());
     }
 
     #[test]
@@ -199,5 +213,126 @@ mod tests {
         let mut codec = TcpCodec::new(DecodingOptions::default());
         let mut buf = frame(b"MSGF", 24);
         assert!(codec.decode(&mut buf).unwrap().is_none());
+        assert_eq!(buf.len(), MESSAGE_HEADER_LEN);
+    }
+
+    #[test]
+    fn fewer_than_header_bytes_waits_without_consuming() {
+        let mut codec = TcpCodec::new(DecodingOptions::default());
+        for len in [0, 1, 4, MESSAGE_HEADER_LEN - 1] {
+            let mut buf = BytesMut::from(&b"HELF\x10\x00\x00"[..len]);
+            assert!(codec.decode(&mut buf).unwrap().is_none());
+            assert_eq!(buf.len(), len);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_message_type() {
+        let mut codec = TcpCodec::new(DecodingOptions::default());
+        for bad_type in [b"FOOF", b"HELC", b"ACKA"] {
+            let mut buf = frame(bad_type, MESSAGE_HEADER_LEN as u32);
+            let err = codec.decode(&mut buf).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                io::Error::from(StatusCode::BadCommunicationError).to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_frame_exceeding_max_message_size_before_buffering_body() {
+        let mut codec = TcpCodec::new(DecodingOptions {
+            max_message_size: 32,
+            ..Default::default()
+        });
+        // Only the 8-byte header is present, yet declared size > max_message_size must fail immediately.
+        let mut buf = frame(b"HELF", 64);
+        assert!(codec.decode(&mut buf).is_err());
+        assert_eq!(buf.len(), MESSAGE_HEADER_LEN);
+    }
+
+    #[test]
+    fn encodes_and_decodes_all_message_variants() {
+        let mut codec = TcpCodec::new(DecodingOptions::default());
+
+        let hello = HelloMessage::new("opc.tcp://127.0.0.1:4840/", 65536, 65536, 16_777_216, 0);
+        let ack = AcknowledgeMessage::new(0, 65536, 65536, 16_777_216, 16);
+        let err_msg = ErrorMessage::new(StatusCode::BadTcpInternalError, "internal failure");
+        let rev_hello = ReverseHelloMessage::new("urn:test:server", "opc.tcp://127.0.0.1:4840/");
+
+        let mut sc = SecureChannel::new_no_certificate_store();
+        sc.set_security_mode(MessageSecurityMode::None);
+        sc.set_security_policy(SecurityPolicy::None);
+        let chunk = MessageChunk::new(
+            7,
+            99,
+            MessageChunkType::Message,
+            MessageIsFinalType::Final,
+            &sc,
+            b"hello opc-ua",
+        )
+        .unwrap();
+        let expected_chunk_bytes = chunk.data.clone();
+
+        // Encode all 5 variants back-to-back into a single buffer to also exercise pipelining.
+        let mut buf = BytesMut::new();
+        codec
+            .encode(Message::Hello(hello.clone()), &mut buf)
+            .unwrap();
+        codec
+            .encode(Message::Acknowledge(ack.clone()), &mut buf)
+            .unwrap();
+        codec
+            .encode(Message::Error(err_msg.clone()), &mut buf)
+            .unwrap();
+        codec
+            .encode(Message::ReverseHello(rev_hello.clone()), &mut buf)
+            .unwrap();
+        codec.encode(Message::Chunk(chunk), &mut buf).unwrap();
+
+        match codec.decode(&mut buf).unwrap() {
+            Some(Message::Hello(decoded)) => assert_eq!(decoded, hello),
+            other => panic!("expected Hello, got {other:?}"),
+        }
+        match codec.decode(&mut buf).unwrap() {
+            Some(Message::Acknowledge(decoded)) => assert_eq!(decoded, ack),
+            other => panic!("expected Acknowledge, got {other:?}"),
+        }
+        match codec.decode(&mut buf).unwrap() {
+            Some(Message::Error(decoded)) => assert_eq!(decoded, err_msg),
+            other => panic!("expected Error, got {other:?}"),
+        }
+        match codec.decode(&mut buf).unwrap() {
+            Some(Message::ReverseHello(decoded)) => assert_eq!(decoded, rev_hello),
+            other => panic!("expected ReverseHello, got {other:?}"),
+        }
+        match codec.decode(&mut buf).unwrap() {
+            Some(Message::Chunk(decoded)) => assert_eq!(decoded.data, expected_chunk_bytes),
+            other => panic!("expected Chunk, got {other:?}"),
+        }
+        assert!(codec.decode(&mut buf).unwrap().is_none());
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn decodes_frame_arriving_incrementally() {
+        let mut codec = TcpCodec::new(DecodingOptions::default());
+        let hello = HelloMessage::new("opc.tcp://localhost:4840/", 8192, 8192, 65536, 4);
+
+        let mut encoded = BytesMut::new();
+        codec
+            .encode(Message::Hello(hello.clone()), &mut encoded)
+            .unwrap();
+
+        let split_at = encoded.len() / 2;
+        let mut incoming = BytesMut::from(&encoded[..split_at]);
+        assert!(codec.decode(&mut incoming).unwrap().is_none());
+
+        incoming.extend_from_slice(&encoded[split_at..]);
+        match codec.decode(&mut incoming).unwrap() {
+            Some(Message::Hello(decoded)) => assert_eq!(decoded, hello),
+            other => panic!("expected Hello, got {other:?}"),
+        }
+        assert!(incoming.is_empty());
     }
 }

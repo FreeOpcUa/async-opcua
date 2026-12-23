@@ -138,6 +138,8 @@ impl SequenceNumberHandle {
 
 #[cfg(test)]
 mod tests {
+    use opcua_types::StatusCode;
+
     use super::SequenceNumberHandle;
 
     #[test]
@@ -263,5 +265,87 @@ mod tests {
         // Switching to the mode already in use changes nothing, as on a renewal.
         receive.set_is_legacy(false);
         receive.validate_and_increment(3).unwrap();
+    }
+
+    #[test]
+    fn legacy_boundary_at_1024_and_increment_zero() {
+        let mut seq = SequenceNumberHandle::new(true);
+        seq.increment(0);
+        assert_eq!(seq.current(), 1);
+
+        // At min_value in legacy mode, 1023 is accepted (< 1024) but 1024 is rejected.
+        let err = seq.validate_and_increment(1024).unwrap_err();
+        assert_eq!(err.status(), StatusCode::BadSequenceNumberInvalid);
+        assert_eq!(seq.current(), 1);
+
+        assert!(seq.validate_and_increment(1023).is_ok());
+        assert_eq!(seq.current(), 1024);
+
+        // Once past min_value, another value < 1024 is rejected.
+        let err = seq.validate_and_increment(5).unwrap_err();
+        assert_eq!(err.status(), StatusCode::BadSequenceNumberInvalid);
+        assert_eq!(seq.current(), 1024);
+
+        // increment(0) at max_value does not wrap.
+        let max_legacy = seq.max_value();
+        seq.set(max_legacy);
+        seq.increment(0);
+        assert_eq!(seq.current(), max_legacy);
+
+        let mut non_legacy = SequenceNumberHandle::new(false);
+        non_legacy.set(u32::MAX);
+        non_legacy.increment(0);
+        assert_eq!(non_legacy.current(), u32::MAX);
+    }
+
+    #[test]
+    fn set_is_legacy_transitions() {
+        // Switching from non-legacy 0 to legacy clamps to legacy min (1).
+        let mut seq = SequenceNumberHandle::new(false);
+        assert_eq!(seq.current(), 0);
+        seq.set_is_legacy(true);
+        assert!(seq.is_legacy());
+        assert_eq!(seq.current(), 1);
+
+        // Switching to the same legacy mode is a no-op.
+        seq.set(42);
+        seq.set_is_legacy(true);
+        assert_eq!(seq.current(), 42);
+
+        // Switching from legacy to non-legacy preserves mid-range values.
+        seq.set_is_legacy(false);
+        assert!(!seq.is_legacy());
+        assert_eq!(seq.current(), 42);
+
+        // Switching back to legacy preserves mid-range values and exact legacy max.
+        seq.set_is_legacy(true);
+        assert_eq!(seq.current(), 42);
+
+        seq.set_is_legacy(false);
+        seq.set(u32::MAX - 1024);
+        seq.set_is_legacy(true);
+        assert_eq!(seq.current(), u32::MAX - 1024);
+
+        // Values above legacy max wrap cleanly into [1..=1024].
+        seq.set_is_legacy(false);
+        seq.set(u32::MAX - 1023);
+        seq.set_is_legacy(true);
+        assert_eq!(seq.current(), 1);
+
+        seq.set_is_legacy(false);
+        seq.set(u32::MAX);
+        seq.set_is_legacy(true);
+        assert_eq!(seq.current(), 1024);
+    }
+
+    #[test]
+    fn new_at_wraps_modulo_max() {
+        let legacy = SequenceNumberHandle::new_at(true, u32::MAX - 1024);
+        assert!(legacy.is_legacy());
+        assert_eq!(legacy.current(), 0);
+
+        let non_legacy = SequenceNumberHandle::new_at(false, 42);
+        assert!(!non_legacy.is_legacy());
+        assert_eq!(non_legacy.current(), 42);
     }
 }

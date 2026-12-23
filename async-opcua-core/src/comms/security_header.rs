@@ -247,3 +247,177 @@ impl SimpleBinaryDecodable for SequenceHeader {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    fn encode_to_vec<T: SimpleBinaryEncodable>(value: &T) -> Vec<u8> {
+        let mut buf = Vec::new();
+        value.encode(&mut buf).unwrap();
+        assert_eq!(buf.len(), value.byte_len());
+        buf
+    }
+
+    #[test]
+    fn symmetric_security_header_round_trip() {
+        let options = DecodingOptions::default();
+        for token_id in [0, 42, u32::MAX] {
+            let header = SymmetricSecurityHeader { token_id };
+            assert_eq!(header.byte_len(), 4);
+            let encoded = encode_to_vec(&header);
+
+            let decoded =
+                SymmetricSecurityHeader::decode(&mut Cursor::new(&encoded), &options).unwrap();
+            assert_eq!(decoded, header);
+
+            let wrapped = SecurityHeader::Symmetric(header.clone());
+            let wrapped_bytes = encode_to_vec(&wrapped);
+            let decoded_wrapped = SecurityHeader::decode_from_stream(
+                &mut Cursor::new(&wrapped_bytes),
+                false,
+                &options,
+            )
+            .unwrap();
+            assert_eq!(decoded_wrapped, wrapped);
+        }
+
+        // Truncated input fails.
+        assert!(SymmetricSecurityHeader::decode(&mut Cursor::new(&[1u8, 2, 3]), &options).is_err());
+    }
+
+    #[test]
+    fn asymmetric_security_header_round_trip_and_none() {
+        let options = DecodingOptions::default();
+
+        let none_header = AsymmetricSecurityHeader::none();
+        assert_eq!(
+            none_header.security_policy_uri,
+            UAString::from(SecurityPolicy::None.to_uri())
+        );
+        assert!(none_header.sender_certificate.is_null());
+        assert!(none_header.receiver_certificate_thumbprint.is_null());
+
+        let encoded_none = encode_to_vec(&none_header);
+        let decoded_none =
+            AsymmetricSecurityHeader::decode(&mut Cursor::new(&encoded_none), &options).unwrap();
+        assert_eq!(decoded_none, none_header);
+
+        let full_header = AsymmetricSecurityHeader {
+            security_policy_uri: UAString::from(SecurityPolicy::Basic256Sha256.to_uri()),
+            sender_certificate: ByteString::from(vec![0x30, 0x82, 0x01, 0x02]),
+            receiver_certificate_thumbprint: ByteString::from(vec![
+                0xAB;
+                Thumbprint::THUMBPRINT_SIZE
+            ]),
+        };
+        let wrapped = SecurityHeader::Asymmetric(full_header.clone());
+        let encoded = encode_to_vec(&wrapped);
+        let decoded =
+            SecurityHeader::decode_from_stream(&mut Cursor::new(&encoded), true, &options).unwrap();
+        assert_eq!(decoded, wrapped);
+    }
+
+    #[test]
+    fn asymmetric_security_header_empty_policy_uri_allowed_and_unknown_rejected() {
+        let options = DecodingOptions::default();
+
+        // Empty URI is treated as SecurityPolicy::None.
+        let empty_uri = AsymmetricSecurityHeader {
+            security_policy_uri: UAString::from(""),
+            sender_certificate: ByteString::null(),
+            receiver_certificate_thumbprint: ByteString::null(),
+        };
+        let encoded = encode_to_vec(&empty_uri);
+        let decoded =
+            SecurityHeader::decode_from_stream(&mut Cursor::new(&encoded), true, &options).unwrap();
+        assert_eq!(decoded, SecurityHeader::Asymmetric(empty_uri));
+
+        // Unknown security policy URI must be rejected.
+        let unknown_uri = AsymmetricSecurityHeader {
+            security_policy_uri: UAString::from(
+                "http://opcfoundation.org/UA/SecurityPolicy#Unknown",
+            ),
+            sender_certificate: ByteString::null(),
+            receiver_certificate_thumbprint: ByteString::null(),
+        };
+        let encoded = encode_to_vec(&unknown_uri);
+        let err = SecurityHeader::decode_from_stream(&mut Cursor::new(&encoded), true, &options)
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::BadSecurityPolicyRejected);
+    }
+
+    #[test]
+    fn asymmetric_security_header_rejects_oversized_certificate() {
+        let options = DecodingOptions::default();
+
+        // Max - 1 is accepted.
+        let max_valid = AsymmetricSecurityHeader {
+            security_policy_uri: UAString::from(SecurityPolicy::None.to_uri()),
+            sender_certificate: ByteString::from(vec![0x11; constants::MAX_CERTIFICATE_LENGTH - 1]),
+            receiver_certificate_thumbprint: ByteString::null(),
+        };
+        let encoded = encode_to_vec(&max_valid);
+        assert!(AsymmetricSecurityHeader::decode(&mut Cursor::new(&encoded), &options).is_ok());
+
+        // Length >= MAX_CERTIFICATE_LENGTH is rejected.
+        let oversized = AsymmetricSecurityHeader {
+            security_policy_uri: UAString::from(SecurityPolicy::None.to_uri()),
+            sender_certificate: ByteString::from(vec![0x11; constants::MAX_CERTIFICATE_LENGTH]),
+            receiver_certificate_thumbprint: ByteString::null(),
+        };
+        let encoded = encode_to_vec(&oversized);
+        let err =
+            AsymmetricSecurityHeader::decode(&mut Cursor::new(&encoded), &options).unwrap_err();
+        assert_eq!(err.status(), StatusCode::BadEncodingLimitsExceeded);
+    }
+
+    #[test]
+    fn asymmetric_security_header_validates_thumbprint_length() {
+        let options = DecodingOptions::default();
+
+        // Empty (0-byte) non-null thumbprint is allowed.
+        let empty_tp = AsymmetricSecurityHeader {
+            security_policy_uri: UAString::from(SecurityPolicy::None.to_uri()),
+            sender_certificate: ByteString::null(),
+            receiver_certificate_thumbprint: ByteString::from(Vec::new()),
+        };
+        let encoded = encode_to_vec(&empty_tp);
+        assert!(AsymmetricSecurityHeader::decode(&mut Cursor::new(&encoded), &options).is_ok());
+
+        // Non-empty thumbprint with length != 20 is rejected.
+        for bad_len in [
+            1,
+            Thumbprint::THUMBPRINT_SIZE - 1,
+            Thumbprint::THUMBPRINT_SIZE + 1,
+        ] {
+            let bad_tp = AsymmetricSecurityHeader {
+                security_policy_uri: UAString::from(SecurityPolicy::None.to_uri()),
+                sender_certificate: ByteString::null(),
+                receiver_certificate_thumbprint: ByteString::from(vec![0xAA; bad_len]),
+            };
+            let encoded = encode_to_vec(&bad_tp);
+            let err =
+                AsymmetricSecurityHeader::decode(&mut Cursor::new(&encoded), &options).unwrap_err();
+            assert_eq!(err.status(), StatusCode::BadDecodingError);
+        }
+    }
+
+    #[test]
+    fn sequence_header_round_trip_and_truncated() {
+        let options = DecodingOptions::default();
+        let header = SequenceHeader {
+            sequence_number: 12345,
+            request_id: 67890,
+        };
+        assert_eq!(header.byte_len(), 8);
+        let encoded = encode_to_vec(&header);
+        let decoded = SequenceHeader::decode(&mut Cursor::new(&encoded), &options).unwrap();
+        assert_eq!(decoded, header);
+
+        // Truncated input (< 8 bytes) fails.
+        assert!(SequenceHeader::decode(&mut Cursor::new(&encoded[..7]), &options).is_err());
+    }
+}

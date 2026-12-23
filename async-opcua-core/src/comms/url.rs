@@ -144,7 +144,12 @@ mod tests {
         assert!(is_opc_ua_binary_url(
             "opc.tcp://[FEDC:BA98:7654:3210:FEDC:BA98:7654:3210]:80/xyz"
         ));
+        assert!(is_opc_ua_binary_url("OPC.TCP://localhost:4840"));
+        assert!(is_valid_opc_ua_url("opc.tcp://localhost:4840/path"));
         assert!(!is_opc_ua_binary_url("http://foo/xyz"));
+        assert!(!is_valid_opc_ua_url("http://foo/xyz"));
+        assert!(!is_opc_ua_binary_url("not a url"));
+        assert!(!is_opc_ua_binary_url(""));
     }
 
     #[test]
@@ -153,9 +158,55 @@ mod tests {
             "opc.tcp://localhost/xyz",
             "opc.tcp://127.0.0.1/xyz"
         ));
+        assert!(url_matches_except_host(
+            "opc.tcp://foo:4855/",
+            "opc.tcp://bar:4855"
+        ));
+        assert!(url_matches_except_host(
+            "opc.tcp://127.0.0.1:4855/",
+            "opc.tcp://bar:4855"
+        ));
+        assert!(url_matches_except_host(
+            "opc.tcp://foo:4855/",
+            "opc.tcp://127.0.0.1:4855"
+        ));
+        assert!(url_matches_except_host(
+            "opc.tcp://foo:4855/UAServer",
+            "opc.tcp://127.0.0.1:4855/UAServer"
+        ));
+        // Port differences are ignored when matching endpoints.
+        assert!(url_matches_except_host(
+            "opc.tcp://foo:4855/UAServer/",
+            "opc.tcp://127.0.0.1:8888/UAServer"
+        ));
+        assert!(url_matches_except_host(
+            "opc.tcp://foo/xyz?a=1#frag",
+            "opc.tcp://bar/xyz?a=1#frag"
+        ));
+
         assert!(!url_matches_except_host(
             "opc.tcp://localhost/xyz",
             "opc.tcp://127.0.0.1/abc"
+        ));
+        assert!(!url_matches_except_host(
+            "opc.tcp://localhost/xyz",
+            "http://localhost/xyz"
+        ));
+        assert!(!url_matches_except_host(
+            "opc.tcp://localhost/xyz?a=1",
+            "opc.tcp://localhost/xyz?a=2"
+        ));
+        assert!(!url_matches_except_host(
+            "opc.tcp://localhost/xyz#a",
+            "opc.tcp://localhost/xyz#b"
+        ));
+        assert!(!url_matches_except_host(
+            "not a url",
+            "opc.tcp://localhost/xyz"
+        ));
+        assert!(!url_matches_except_host(
+            "opc.tcp://localhost/xyz",
+            "not a url"
         ));
     }
 
@@ -181,6 +232,7 @@ mod tests {
             "opc.tcp://localhost:999/xyz/abc",
             server_url_from_endpoint_url("opc.tcp://localhost:999/xyz/abc?1").unwrap()
         );
+        assert!(server_url_from_endpoint_url("not a url").is_err());
     }
 
     #[test]
@@ -196,6 +248,65 @@ mod tests {
         assert_eq!(
             url_with_replaced_hostname("opc.tcp://localhost:123/x", "127.0.0.1").unwrap(),
             "opc.tcp://127.0.0.1:123/x"
+        );
+        assert_eq!(
+            url_with_replaced_hostname("opc.tcp://localhost/x", "example.com").unwrap(),
+            "opc.tcp://example.com:4840/x"
+        );
+        assert_eq!(
+            url_with_replaced_hostname("opc.tcp://localhost:123/x", "[::1]").unwrap(),
+            "opc.tcp://[::1]:123/x"
+        );
+        assert!(url_with_replaced_hostname("not a url", "bar").is_err());
+    }
+
+    #[test]
+    fn hostname_from_url_test() {
+        assert_eq!(
+            hostname_from_url("opc.tcp://example.com:4840/path")
+                .ok()
+                .as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            hostname_from_url("opc.tcp://[::1]:4840").ok().as_deref(),
+            Some("[::1]")
+        );
+
+        let err = hostname_from_url("opc.tcp:/only/path").unwrap_err();
+        assert!(matches!(err, HostnameFromUrlError::MissingHost));
+        assert_eq!(err.to_string(), "URL missing host");
+
+        let err = hostname_from_url("not a url").unwrap_err();
+        assert!(matches!(err, HostnameFromUrlError::Parse(_)));
+        assert!(err.to_string().starts_with("Failed to parse URL:"));
+    }
+
+    #[test]
+    fn hostname_port_from_url_test() {
+        assert_eq!(
+            hostname_port_from_url("opc.tcp://localhost:4855/path", 4840).unwrap(),
+            ("localhost".to_string(), 4855)
+        );
+        assert_eq!(
+            hostname_port_from_url("opc.tcp://localhost/path", 4840).unwrap(),
+            ("localhost".to_string(), 4840)
+        );
+        assert_eq!(
+            hostname_port_from_url("opc.tcp://[::1]:4855", 4840).unwrap(),
+            ("[::1]".to_string(), 4855)
+        );
+        assert_eq!(
+            hostname_port_from_url("http://localhost:4840", 4840).unwrap_err(),
+            StatusCode::BadTcpEndpointUrlInvalid
+        );
+        assert_eq!(
+            hostname_port_from_url("opc.tcp:/only/path", 4840).unwrap_err(),
+            StatusCode::BadTcpEndpointUrlInvalid
+        );
+        assert_eq!(
+            hostname_port_from_url("not a url", 4840).unwrap_err(),
+            StatusCode::BadTcpEndpointUrlInvalid
         );
     }
 }

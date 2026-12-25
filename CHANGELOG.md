@@ -62,6 +62,7 @@ Adds the `RSA-DH-AesGcm` security policy, the first policy with authenticated en
 #### Fixed
 
  - Reject a second Issue request on a connection with an already open secure channel.
+ - A `CreateMonitoredItems` call that exceeds `max_monitored_items_per_sub` now creates the items that fit and fails the rest with `BadTooManyMonitoredItems` in their own result, instead of failing the whole call. This also holds when several calls on the same subscription run at the same time.
 
 ## 0.20.1 - 2026-12-21
 

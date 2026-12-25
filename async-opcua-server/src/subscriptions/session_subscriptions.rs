@@ -251,20 +251,36 @@ impl SessionSubscriptions {
 
     /// Register pending monitored items for every request that is going to be passed
     /// to node managers. Returns the handles of the registered items.
+    ///
+    /// Requests that do not fit in the subscription, given `max_per_sub` (0 for no limit),
+    /// get `BadTooManyMonitoredItems` and are not registered. The count includes pending
+    /// items, and this runs under the lock that registers them, so concurrent calls on the
+    /// same subscription cannot go past the limit together.
     pub(super) fn register_pending_monitored_items(
         &mut self,
         subscription_id: u32,
-        requests: &[CreateMonitoredItem],
+        requests: &mut [CreateMonitoredItem],
+        max_per_sub: usize,
     ) -> Result<Vec<MonitoredItemHandle>, StatusCode> {
         let Some(sub) = self.subscriptions.get_mut(&subscription_id) else {
             return Err(StatusCode::BadSubscriptionIdInvalid);
         };
 
+        let mut remaining = if max_per_sub == 0 {
+            usize::MAX
+        } else {
+            max_per_sub.saturating_sub(sub.len())
+        };
         let mut handles = Vec::new();
-        for item in requests {
+        for item in requests.iter_mut() {
             if !item.is_pending_node_manager() {
                 continue;
             }
+            if remaining == 0 {
+                item.set_status(StatusCode::BadTooManyMonitoredItems);
+                continue;
+            }
+            remaining -= 1;
             sub.insert_pending(
                 item.handle().monitored_item_id,
                 MonitoredItem::new_pending(item),

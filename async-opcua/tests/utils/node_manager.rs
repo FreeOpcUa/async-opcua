@@ -66,6 +66,10 @@ pub struct IssueEmulation {
     pub notify_on_create: Mutex<Option<Variant>>,
     /// Block inside `create_monitored_items` until the test adds a permit to this semaphore.
     pub create_gate: Mutex<Option<std::sync::Arc<tokio::sync::Semaphore>>>,
+    /// Block inside `read_values` until the test adds a permit to this semaphore.
+    pub read_gate: Mutex<Option<std::sync::Arc<tokio::sync::Semaphore>>>,
+    /// Number of reads that have reached `read_gate`.
+    pub reads_at_gate: AtomicU32,
 }
 
 /// Information about calls made to the node manager impl, for verifying in tests.
@@ -163,6 +167,12 @@ impl InMemoryNodeManagerImpl for TestNodeManagerImpl {
             .is_ok()
         {
             panic!("Something went wrong! (Error emulation)");
+        }
+
+        let gate = self.issues.read_gate.lock().clone();
+        if let Some(gate) = gate {
+            self.issues.reads_at_gate.fetch_add(1, Ordering::Relaxed);
+            let _permit = gate.acquire().await.unwrap();
         }
 
         if self.issues.slow_read.load(Ordering::Relaxed) {

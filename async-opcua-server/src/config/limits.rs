@@ -102,7 +102,9 @@ pub struct SubscriptionLimits {
     /// Default value of `KeepAliveCount`, used if the client sets it to 0.
     #[serde(default = "defaults::default_keep_alive_count")]
     pub default_keep_alive_count: u32,
-    /// Maximum number of monitored items per subscription, 0 for no limit
+    /// Maximum number of monitored items per subscription, 0 for no limit.
+    /// A CreateMonitoredItems call that does not fit creates the items that do, and
+    /// the rest fail with `BadTooManyMonitoredItems` in their own result.
     #[serde(default = "defaults::max_monitored_items_per_sub")]
     pub max_monitored_items_per_sub: usize,
     /// Maximum number of values in a monitored item queue

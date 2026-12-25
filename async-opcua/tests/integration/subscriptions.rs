@@ -1511,3 +1511,300 @@ async fn subscription_deleted_during_create_monitored_items() {
     assert_eq!(notified_items(&tester.handle, &id), 0);
     assert!(nm.inner().deleted_monitored_items().contains(&id));
 }
+
+/// Connects to a server that allows `max_per_sub` monitored items per subscription
+/// (0 = unlimited) and creates one empty subscription.
+async fn setup_with_item_limit(max_per_sub: usize) -> (Tester, std::sync::Arc<Session>, u32) {
+    let mut server = default_server();
+    server
+        .limits_mut()
+        .subscriptions
+        .max_monitored_items_per_sub = max_per_sub;
+    let mut tester = Tester::new(server, false).await;
+    let session = tester
+        .connect_and_wait(
+            SecurityPolicy::None,
+            MessageSecurityMode::None,
+            IdentityToken::Anonymous,
+        )
+        .await
+        .unwrap();
+    let (notifs, _data, _) = ChannelNotifications::new();
+    let sub_id = session
+        .create_subscription(Duration::from_millis(100), 100, 20, 1000, 0, true, notifs)
+        .await
+        .unwrap();
+    (tester, session, sub_id)
+}
+
+/// Nodes that exist in the core namespace, so creating them succeeds.
+fn existing_nodes(n: usize) -> Vec<MonitoredItemCreateRequest> {
+    use opcua::types::VariableId::*;
+    let all: [NodeId; 6] = [
+        Server_ServerStatus_State.into(),
+        Server_ServerStatus_CurrentTime.into(),
+        Server_ServerStatus_StartTime.into(),
+        Server_ServerStatus_BuildInfo_ProductName.into(),
+        Server_ServerStatus_BuildInfo_ProductUri.into(),
+        Server_ServerStatus_BuildInfo_SoftwareVersion.into(),
+    ];
+    all[..n].iter().cloned().map(Into::into).collect()
+}
+
+// The result type is not re-exported by the client, so this cannot be a function.
+macro_rules! statuses {
+    ($res:expr) => {
+        $res.iter()
+            .map(|r| r.result.status_code)
+            .collect::<Vec<StatusCode>>()
+    };
+}
+
+/// A call that does not fit in the subscription creates what fits, and marks the rest
+/// per item, in request order.
+#[tokio::test]
+async fn create_monitored_items_over_subscription_limit_creates_what_fits() {
+    let (_tester, session, sub) = setup_with_item_limit(3).await;
+    let res = session
+        .create_monitored_items(sub, TimestampsToReturn::Both, existing_nodes(5))
+        .await
+        .unwrap();
+    assert_eq!(
+        statuses!(res),
+        vec![
+            StatusCode::Good,
+            StatusCode::Good,
+            StatusCode::Good,
+            StatusCode::BadTooManyMonitoredItems,
+            StatusCode::BadTooManyMonitoredItems,
+        ]
+    );
+    // Rejected items must not occupy a slot, and the subscription stays full.
+    let res = session
+        .create_monitored_items(sub, TimestampsToReturn::Both, existing_nodes(1))
+        .await
+        .unwrap();
+    assert_eq!(statuses!(res), vec![StatusCode::BadTooManyMonitoredItems]);
+}
+
+#[tokio::test]
+async fn create_monitored_items_exactly_at_subscription_limit() {
+    let (_tester, session, sub) = setup_with_item_limit(3).await;
+    let res = session
+        .create_monitored_items(sub, TimestampsToReturn::Both, existing_nodes(3))
+        .await
+        .unwrap();
+    assert_eq!(statuses!(res), vec![StatusCode::Good; 3]);
+}
+
+/// Capacity left by items created in earlier calls is what a later call can use.
+#[tokio::test]
+async fn create_monitored_items_uses_remaining_capacity_of_subscription() {
+    let (_tester, session, sub) = setup_with_item_limit(3).await;
+    let res = session
+        .create_monitored_items(sub, TimestampsToReturn::Both, existing_nodes(2))
+        .await
+        .unwrap();
+    assert_eq!(statuses!(res), vec![StatusCode::Good; 2]);
+
+    let res = session
+        .create_monitored_items(sub, TimestampsToReturn::Both, existing_nodes(3))
+        .await
+        .unwrap();
+    assert_eq!(
+        statuses!(res),
+        vec![
+            StatusCode::Good,
+            StatusCode::BadTooManyMonitoredItems,
+            StatusCode::BadTooManyMonitoredItems,
+        ]
+    );
+}
+
+/// An item that fails validation does not use up capacity that a valid item behind it needs.
+#[tokio::test]
+async fn invalid_items_do_not_consume_subscription_capacity() {
+    let (_tester, session, sub) = setup_with_item_limit(1).await;
+    let mut nodes = existing_nodes(1);
+    nodes.insert(
+        0,
+        MonitoredItemCreateRequest {
+            item_to_monitor: ReadValueId {
+                node_id: NodeId::new(0, "DoesNotExist"),
+                attribute_id: 9999,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let res = session
+        .create_monitored_items(sub, TimestampsToReturn::Both, nodes)
+        .await
+        .unwrap();
+    assert_eq!(
+        statuses!(res),
+        vec![StatusCode::BadAttributeIdInvalid, StatusCode::Good]
+    );
+}
+
+#[tokio::test]
+async fn create_monitored_items_unlimited_when_subscription_limit_is_zero() {
+    let (_tester, session, sub) = setup_with_item_limit(0).await;
+    let res = session
+        .create_monitored_items(sub, TimestampsToReturn::Both, existing_nodes(6))
+        .await
+        .unwrap();
+    assert_eq!(statuses!(res), vec![StatusCode::Good; 6]);
+}
+
+/// The per-call limit is unchanged: it still rejects the whole call.
+#[tokio::test]
+async fn per_call_limit_still_rejects_whole_call() {
+    let (tester, session, sub) = setup_with_item_limit(100).await;
+    let per_call = tester
+        .handle
+        .info()
+        .config
+        .limits
+        .operational
+        .max_monitored_items_per_call;
+    let nodes = (0..per_call + 1)
+        .map(|i| NodeId::new(2, i as u32).into())
+        .collect::<Vec<MonitoredItemCreateRequest>>();
+    let e = session
+        .create_monitored_items(sub, TimestampsToReturn::Both, nodes)
+        .await
+        .unwrap_err();
+    assert_eq!(e.status(), StatusCode::BadTooManyOperations);
+}
+
+/// Two calls on the same subscription that run at the same time cannot go past the limit
+/// together. The first call is held between reading the subscription and registering its
+/// items, by blocking the EURange read of a percent deadband item, while the second call
+/// fills the subscription.
+#[tokio::test]
+async fn concurrent_create_monitored_items_do_not_exceed_subscription_limit() {
+    let mut server = test_server();
+    server
+        .limits_mut()
+        .subscriptions
+        .max_monitored_items_per_sub = 2;
+    let mut tester = Tester::new(server, false).await;
+    let nm = tester
+        .handle
+        .node_managers()
+        .get_of_type::<TestNodeManager>()
+        .unwrap();
+    let (session, lp) = tester.connect_default().await.unwrap();
+    lp.spawn();
+    timeout(Duration::from_secs(2), session.wait_for_connection())
+        .await
+        .unwrap();
+
+    let id = nm.inner().next_node_id();
+    nm.inner().add_node(
+        nm.address_space(),
+        tester.handle.type_tree(),
+        VariableBuilder::new(&id, "WithRange", "WithRange")
+            .value(6.0f64)
+            .data_type(DataTypeId::Double)
+            .access_level(AccessLevel::CURRENT_READ)
+            .user_access_level(AccessLevel::CURRENT_READ)
+            .build()
+            .into(),
+        &ObjectId::ObjectsFolder.into(),
+        &ReferenceTypeId::Organizes.into(),
+        Some(&VariableTypeId::BaseDataVariableType.into()),
+        Vec::new(),
+    );
+    let prop_id = nm.inner().next_node_id();
+    nm.inner().add_node(
+        nm.address_space(),
+        tester.handle.type_tree(),
+        VariableBuilder::new(&prop_id, "EURange", "EURange")
+            .value(Range {
+                low: 5.0,
+                high: 15.0,
+            })
+            .data_type(DataTypeId::Range)
+            .access_level(AccessLevel::CURRENT_READ)
+            .user_access_level(AccessLevel::CURRENT_READ)
+            .build()
+            .into(),
+        &id,
+        &ReferenceTypeId::HasProperty.into(),
+        Some(&VariableTypeId::PropertyType.into()),
+        Vec::new(),
+    );
+
+    let (notifs, _data, _) = ChannelNotifications::new();
+    let sub = session
+        .create_subscription(Duration::from_millis(100), 100, 20, 1000, 0, true, notifs)
+        .await
+        .unwrap();
+
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    *nm.inner().issues().read_gate.lock() = Some(gate.clone());
+
+    let held = session.create_monitored_items(
+        sub,
+        TimestampsToReturn::Both,
+        vec![MonitoredItemCreateRequest {
+            item_to_monitor: ReadValueId {
+                node_id: id.clone(),
+                attribute_id: AttributeId::Value as u32,
+                ..Default::default()
+            },
+            monitoring_mode: MonitoringMode::Reporting,
+            requested_parameters: MonitoringParameters {
+                sampling_interval: 0.0,
+                queue_size: 10,
+                discard_oldest: true,
+                filter: ExtensionObject::from_message(DataChangeFilter {
+                    trigger: DataChangeTrigger::StatusValue,
+                    deadband_type: DeadbandType::Percent as u32,
+                    deadband_value: 20.0,
+                }),
+                ..Default::default()
+            },
+        }],
+    );
+    let fill = async {
+        // Wait until the held call is blocked reading the EURange, which is after it has
+        // looked up the subscription and before it registers its item.
+        timeout(Duration::from_secs(2), async {
+            while nm
+                .inner()
+                .issues()
+                .reads_at_gate
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == 0
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let res = session
+            .create_monitored_items(sub, TimestampsToReturn::Both, existing_nodes(2))
+            .await;
+        *nm.inner().issues().read_gate.lock() = None;
+        gate.add_permits(100);
+        res
+    };
+    let (held_res, fill_res) = timeout(Duration::from_secs(5), async { tokio::join!(held, fill) })
+        .await
+        .unwrap();
+
+    assert_eq!(statuses!(fill_res.unwrap()), vec![StatusCode::Good; 2]);
+    assert_eq!(
+        statuses!(held_res.unwrap()),
+        vec![StatusCode::BadTooManyMonitoredItems]
+    );
+    // The subscription holds exactly the limit.
+    let res = session
+        .create_monitored_items(sub, TimestampsToReturn::Both, existing_nodes(1))
+        .await
+        .unwrap();
+    assert_eq!(statuses!(res), vec![StatusCode::BadTooManyMonitoredItems]);
+}

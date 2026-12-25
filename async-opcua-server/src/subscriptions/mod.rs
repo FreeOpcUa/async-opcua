@@ -544,20 +544,25 @@ impl SubscriptionCache {
     /// produce notifications while creating them, but they are not published until
     /// [`PendingMonitoredItems::finish`] is called. If the returned guard is dropped without
     /// being finished, the pending items are removed.
+    ///
+    /// Requests past `max_monitored_items_per_sub` get `BadTooManyMonitoredItems` and are
+    /// not registered.
     pub(crate) fn register_pending_monitored_items(
         self: &Arc<Self>,
         session_id: u32,
         subscription_id: u32,
-        requests: &[CreateMonitoredItem],
+        requests: &mut [CreateMonitoredItem],
     ) -> Result<PendingMonitoredItems, StatusCode> {
         let mut lck = trace_write_lock!(self.inner);
         let Some(cache) = lck.session_subscriptions.get(&session_id).cloned() else {
             return Err(StatusCode::BadNoSubscription);
         };
 
-        let handles = cache
-            .lock()
-            .register_pending_monitored_items(subscription_id, requests)?;
+        let handles = cache.lock().register_pending_monitored_items(
+            subscription_id,
+            requests,
+            self.limits.max_monitored_items_per_sub,
+        )?;
 
         let mut items = Vec::with_capacity(handles.len());
         for create in requests.iter().filter(|r| r.is_pending_node_manager()) {

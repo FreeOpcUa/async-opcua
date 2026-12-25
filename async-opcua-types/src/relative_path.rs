@@ -111,6 +111,14 @@ impl TryFrom<&str> for RelativePath {
     }
 }
 
+impl std::str::FromStr for RelativePath {
+    type Err = RelativePathError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        RelativePath::from_str(value, &RelativePathElement::default_node_resolver)
+    }
+}
+
 impl TryFrom<&String> for RelativePath {
     type Error = RelativePathError;
 

@@ -597,6 +597,27 @@ fn encrypt_decrypt_password() {
     );
 }
 
+/// A secret from the network may hold less than the length and the server nonce.
+#[test]
+fn decrypt_password_shorter_than_the_nonce() {
+    let (cert, pkey) = make_test_cert_1024();
+
+    // Encrypted with a nonce of 4 bytes, opened by a server whose nonce has 32.
+    let secret = legacy_secret_encrypt(
+        b"",
+        &[1, 2, 3, 4],
+        &cert,
+        SecurityPolicy::Aes128Sha256RsaOaep,
+    )
+    .unwrap();
+    let nonce = random::byte_string(32);
+    let result = legacy_secret_decrypt::<
+        <Aes128Sha256RsaOaep as RsaSecurityPolicy>::AsymmetricEncryption,
+    >(&secret, nonce.as_ref(), &pkey);
+
+    assert!(result.is_err());
+}
+
 /// A server whose certificate is signed by a CA sends the chain that issued it, which OPC UA Part 6
 /// allows in an ApplicationInstanceCertificate. Decoding must yield the leading certificate rather
 /// than fail on the ones behind it — Siemens WinCC Unified sends two, and no endpoint it advertises

@@ -295,7 +295,13 @@ pub(crate) fn legacy_secret_decrypt<T: RsaAsymmetricEncryptionAlgorithm>(
             Err(Error::decoding("Invalid plaintext size"))
         } else {
             let nonce_len = server_nonce.len();
-            let nonce_begin = actual_size - nonce_len;
+            // The secret comes from the network, so it may be shorter than the length and the nonce.
+            let Some(nonce_begin) = actual_size
+                .checked_sub(nonce_len)
+                .filter(|begin| *begin >= 4)
+            else {
+                return Err(Error::decoding("Invalid plaintext size"));
+            };
             let nonce = &dst[nonce_begin..(nonce_begin + nonce_len)];
             if nonce != server_nonce {
                 Err(Error::decoding("Invalid nonce"))

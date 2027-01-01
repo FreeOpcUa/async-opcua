@@ -74,8 +74,7 @@ impl FromStr for Identifier {
         // <guidid>     = "g=" 8HEXDIG 3("-" 4HEXDIG) "-" 12HEXDIG
         // <opaqueid>   = "b=" BASE64
 
-        if s.len() < 3 {
-            // "s=" and "b=" are invalid
+        if s.len() < 2 {
             Err(())
         } else {
             let k = &s[..2];

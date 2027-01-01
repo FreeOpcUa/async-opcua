@@ -16,7 +16,9 @@ use crate::{
     byte_string::ByteString,
     encoding::{BinaryDecodable, BinaryEncodable, EncodingResult},
     guid::Guid,
-    node_id::{Identifier, NodeId},
+    node_id::{
+        percent_encode_uri, try_parse_node_id_part, try_parse_node_id_uri_part, Identifier, NodeId,
+    },
     read_u16, read_u32, read_u8,
     status_code::StatusCode,
     string::*,
@@ -449,85 +451,14 @@ impl From<NodeId> for ExpandedNodeId {
 
 impl fmt::Display for ExpandedNodeId {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        if self.server_index != 0 {
-            write!(f, "svr={};", self.server_index)?;
-        }
-
-        if !self.namespace_uri.is_empty()
-            && self.namespace_uri.as_ref() != "http://opcfoundation.org/UA/"
-        {
-            let nsu = self
-                .namespace_uri
-                .as_ref()
-                .replace('%', "%25")
-                .replace(';', "%3B");
-            write!(f, "nsu={};{}", nsu, self.node_id.identifier)?;
-        } else {
-            write!(f, "{}", self.node_id)?;
-        }
-
-        Ok(())
+        self.fmt_internal(f, |_| None::<&str>)
     }
 }
 
 impl FromStr for ExpandedNodeId {
     type Err = StatusCode;
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        // Parses a node from a string using the format specified in 5.1.12 part 6
-        //
-        // <expanded-node-id>   = <node-id>
-        // <expanded-node-id>   =/ <server-index> ";" <node-id>
-        // <server-index>       = "svr=" *DIGIT
-        // <node-id>            = <identifier>
-        // <node-id>	        =/ <namespace-index> ";" <identifier>
-        // <node-id>	        =/ <namespace-uri> ";" <identifier>
-        // <namespace-index>    = "ns=" 1*DIGIT
-        // <namespace-uri>      = "nsu=" ENCODEDURI
-
-        let (server_index, s) = match s.strip_prefix("svr=") {
-            Some(s) => {
-                let (si, s) = s.split_once(';').ok_or(StatusCode::BadNodeIdInvalid)?;
-                let si = si
-                    .parse::<u32>()
-                    .map_err(|_| StatusCode::BadNodeIdInvalid)?;
-                (si, s)
-            }
-            None => (0, s),
-        };
-
-        // Either ns, nsu or none. Both are not allowed.
-
-        let (namespace_uri, s) = match s.strip_prefix("nsu=") {
-            Some(s) => {
-                let (nsu, s) = s.split_once(';').ok_or(StatusCode::BadNodeIdInvalid)?;
-                // We do not check that the URI is valid according to rfc3986, but we reject empty strings.
-                if nsu.is_empty() {
-                    return Err(StatusCode::BadNodeIdInvalid);
-                }
-                let nsu = nsu
-                    .replace("%3b", ";")
-                    .replace("%3B", ";")
-                    .replace("%25", "%")
-                    .into();
-                (nsu, s)
-            }
-            None => (UAString::null(), s),
-        };
-
-        let node_id = if namespace_uri.is_null() {
-            s.parse::<NodeId>()?
-        } else {
-            let identifier = s
-                .parse::<Identifier>()
-                .map_err(|_| StatusCode::BadNodeIdInvalid)?;
-            NodeId::new(0, identifier)
-        };
-
-        Ok(ExpandedNodeId {
-            server_index,
-            namespace_uri,
-            node_id,
-        })
+        Self::from_str_with_servers(s, |_| None)
     }
 }
 
@@ -538,6 +469,91 @@ impl ExpandedNodeId {
         T: 'static + Into<ExpandedNodeId>,
     {
         value.into()
+    }
+
+    /// Parses an expanded node id from a string using the format specified in 5.1.12 part 6
+    pub fn from_str_with_servers<F>(
+        s: &str,
+        mut lookup_server: F,
+    ) -> std::result::Result<Self, StatusCode>
+    where
+        F: FnMut(&str) -> Option<u32>,
+    {
+        // <expanded-node-id>   = <node-id>
+        // <expanded-node-id>   =/ <server-index> ";" <node-id>
+        // <expanded-node-id>   =/ <server-uri> ";" <node-id>
+        // <server-index>       = "svr=" *DIGIT
+        // <server-uri>         = "svu=" ENCODEDURI
+        // <node-id>            = <identifier>
+        // <node-id>            =/ <namespace-index> ";" <identifier>
+        // <node-id>            =/ <namespace-uri> ";" <identifier>
+        // <namespace-index>    = "ns=" 1*DIGIT
+        // <namespace-uri>      = "nsu=" ENCODEDURI
+
+        let (server_index, s) = match try_parse_node_id_part(s, "svr=")? {
+            Some((svr, s)) => (svr, s),
+            None => match try_parse_node_id_uri_part(s, "svu=")? {
+                Some((svu, s)) => {
+                    let svr = lookup_server(svu.as_str()).ok_or(StatusCode::BadNodeIdInvalid)?;
+                    (svr, s)
+                }
+                None => (0, s),
+            },
+        };
+
+        let (namespace_uri, namespace, s) = match try_parse_node_id_part(s, "ns=")? {
+            Some((ns, s)) => (UAString::null(), ns, s),
+            None => match try_parse_node_id_uri_part(s, "nsu=")? {
+                Some((nsu, s)) => (nsu.into(), 0, s),
+                None => (UAString::null(), 0, s),
+            },
+        };
+
+        let identifier = s
+            .parse::<Identifier>()
+            .map_err(|_| StatusCode::BadNodeIdInvalid)?;
+
+        let node_id = NodeId::new(namespace, identifier);
+
+        Ok(ExpandedNodeId {
+            server_index,
+            namespace_uri,
+            node_id,
+        })
+    }
+
+    /// Formats an expanded node id as a string using the format specified in 5.1.12 part 6
+    pub fn to_string_with_servers<F, S>(&self, lookup_server: F) -> String
+    where
+        F: FnMut(u32) -> Option<S>,
+        S: AsRef<str>,
+    {
+        let mut s = String::new();
+        self.fmt_internal(&mut s, lookup_server).unwrap();
+        s
+    }
+
+    fn fmt_internal<F, S>(&self, w: &mut impl fmt::Write, mut lookup_server: F) -> fmt::Result
+    where
+        F: FnMut(u32) -> Option<S>,
+        S: AsRef<str>,
+    {
+        let svu = lookup_server(self.server_index);
+
+        match svu {
+            Some(svu) => write!(w, "svu={};", percent_encode_uri(svu.as_ref()))?,
+            None if self.server_index != 0 => write!(w, "svr={};", self.server_index)?,
+            _ => {}
+        }
+
+        if !self.namespace_uri.is_empty()
+            && self.namespace_uri.as_ref() != "http://opcfoundation.org/UA/"
+        {
+            let nsu = percent_encode_uri(self.namespace_uri.as_ref());
+            write!(w, "nsu={};{}", nsu, self.node_id.identifier)
+        } else {
+            write!(w, "{}", self.node_id)
+        }
     }
 
     /// Creates an expanded node id from a namespace URI and an identifier.

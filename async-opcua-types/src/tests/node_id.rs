@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     hash::{Hash, Hasher},
     str::FromStr,
 };
@@ -18,7 +19,6 @@ fn parse_invalid_node_id() {
         " ns=2;i=0 ",
         "ns=99 ;i=35",
         "ns=99;i=x",
-        "ns=99;s=",
         "ns=;s=valid str",
         "ns=;g=efa38e40-f232-497a-a534-f205e800d73", // Missing char
         "ns=65537;s=valid str",
@@ -93,6 +93,38 @@ fn parse_node_id_byte_string() {
 }
 
 #[test]
+fn parse_node_id_with_namespaces() {
+    let mut map = NamespaceMap::new();
+    let ns = map.add_namespace("foo");
+    assert_eq!(
+        NodeId::from_str_with_namespaces("nsu=foo;s=bar", &map)
+            .unwrap()
+            .namespace,
+        ns
+    );
+    assert_eq!(
+        NodeId::from_str_with_namespaces("nsu=baz;s=bar", &map),
+        Err(StatusCode::BadNodeIdInvalid)
+    );
+}
+
+#[test]
+fn format_node_id_with_namespaces() {
+    let mut map = NamespaceMap::new();
+    let ns = map.add_namespace("foo");
+    let node_id = NodeId {
+        namespace: ns,
+        identifier: Identifier::String("bar".into()),
+    };
+    assert_eq!(node_id.to_string_with_namespaces(&map), "nsu=foo;s=bar");
+    let node_id = NodeId {
+        namespace: 20,
+        identifier: Identifier::String("bar".into()),
+    };
+    assert_eq!(node_id.to_string_with_namespaces(&map), "ns=20;s=bar");
+}
+
+#[test]
 fn expanded_node_id() {
     // Parse invalid expanded node ids
     [
@@ -100,14 +132,12 @@ fn expanded_node_id() {
         " ns=1;s=Hello World",
         "svr=33;nsu=http://foo;i=10 ",
         "svr=;nsu=foo;s=Hello World",
-        "svr=5;nsu=;s=Hello World",
         "svr=5;ns=;s=Hello World",
         "svr=5;ns=5;",
         "svr=5;ns=5;x=",
         "svr=5;ns u=foo;s=Hello World",
         "svr=5;nsu=foo;ns=5;s=Hello World",
         "svr=5;ns=5;nsu=foo;s=Hello World",
-        "svr=5;nsu=;s=Hello World",
         "svr=5;nsu=foo;ns=0;s=Hello World",
     ]
     .iter()
@@ -172,6 +202,52 @@ fn expanded_node_id() {
             .unwrap()
             .to_string(),
         String::from("s=Hello World")
+    );
+}
+
+#[test]
+fn parse_expanded_node_id_with_servers() {
+    let mut map = HashMap::new();
+    map.insert("test", 1u32);
+    assert_eq!(
+        ExpandedNodeId::from_str_with_servers("svu=test;nsu=foo;s=bar", |v| map.get(v).copied())
+            .unwrap()
+            .server_index,
+        1
+    );
+    assert_eq!(
+        ExpandedNodeId::from_str_with_servers("svu=unknown;nsu=baz;s=bar", |v| map.get(v).copied()),
+        Err(StatusCode::BadNodeIdInvalid)
+    );
+}
+
+#[test]
+fn format_expanded_node_id_with_servers() {
+    let mut map = HashMap::new();
+    map.insert(1u32, "test");
+    let expanded_node_id = ExpandedNodeId {
+        server_index: 1,
+        namespace_uri: "foo".into(),
+        node_id: NodeId {
+            namespace: 0,
+            identifier: Identifier::String("bar".into()),
+        },
+    };
+    assert_eq!(
+        expanded_node_id.to_string_with_servers(|v| map.get(&v)),
+        "svu=test;nsu=foo;s=bar"
+    );
+    let expanded_node_id = ExpandedNodeId {
+        server_index: 20,
+        namespace_uri: "foo".into(),
+        node_id: NodeId {
+            namespace: 0,
+            identifier: Identifier::String("bar".into()),
+        },
+    };
+    assert_eq!(
+        expanded_node_id.to_string_with_servers(|v| map.get(&v)),
+        "svr=20;nsu=foo;s=bar"
     );
 }
 

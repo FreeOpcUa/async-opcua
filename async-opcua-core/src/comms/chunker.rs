@@ -314,6 +314,12 @@ impl Chunker {
         secure_channel: &SecureChannel,
         chunks: &[MessageChunk],
     ) -> Result<(), Error> {
+        if chunks.is_empty() {
+            return Err(Error::new(
+                StatusCode::BadUnexpectedError,
+                "No chunks to validate",
+            ));
+        }
         let first_sequence_number = {
             let chunk_info = chunks[0].chunk_info(secure_channel)?;
             chunk_info.sequence_header.sequence_number
@@ -327,8 +333,20 @@ impl Chunker {
 
         // Validate that all chunks have incrementing sequence numbers and valid chunk types
         let mut expected_request_id: u32 = 0;
+        let first_message_type = chunks[0]
+            .chunk_info(secure_channel)?
+            .message_header
+            .message_type;
         for (i, chunk) in chunks.iter().enumerate() {
             let chunk_info = chunk.chunk_info(secure_channel)?;
+
+            // All chunks of one message share a message type.
+            if chunk_info.message_header.message_type != first_message_type {
+                return Err(Error::new(
+                    StatusCode::BadTcpMessageTypeInvalid,
+                    "Chunks of one message have different message types",
+                ));
+            }
 
             // Check the channel id of each chunk
             if secure_channel_id != 0

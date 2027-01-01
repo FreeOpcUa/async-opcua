@@ -7,7 +7,7 @@ use opcua_core::{
     comms::{
         buffer::SendBuffer,
         chunker::Chunker,
-        message_chunk::{MessageChunk, MessageIsFinalType},
+        message_chunk::{MessageChunk, MessageChunkType, MessageIsFinalType},
         message_chunk_info::ChunkInfo,
         secure_channel::SecureChannel,
         sequence_number::SequenceNumberHandle,
@@ -388,6 +388,20 @@ impl TcpTransport {
         match message {
             Message::Chunk(chunk) => {
                 let header = chunk.message_header(&channel.decoding_options())?;
+
+                // Part 6, 6.7.2.2: only MSG chunks may be intermediate. Reject the rest before
+                // verifying, since verifying an OpenSecureChannel chunk adopts its security policy.
+                if header.message_type != MessageChunkType::Message
+                    && header.is_final != MessageIsFinalType::Final
+                {
+                    return Err(Error::new(
+                        StatusCode::BadTcpMessageTypeInvalid,
+                        format!(
+                            "{:?} chunk must be final, got {:?}",
+                            header.message_type, header.is_final
+                        ),
+                    ));
+                }
 
                 if header.is_final == MessageIsFinalType::FinalError {
                     self.pending_chunks.clear();

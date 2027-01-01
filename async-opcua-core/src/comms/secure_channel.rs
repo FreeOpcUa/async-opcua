@@ -785,6 +785,21 @@ impl SecureChannel {
         // The security policy dictates the encryption / signature algorithms used by the request
         let security_policy_uri = security_header.security_policy_uri.as_ref();
         let security_policy = SecurityPolicy::from_uri(security_policy_uri);
+
+        // A renewal on an open channel keeps its policy and certificate. Check this before
+        // the policy from the unauthenticated header is adopted: policy None needs no key.
+        let established = self.role == SecureChannelRole::Server && self.secure_channel_id != 0;
+        if established && security_policy != self.security_policy {
+            return Err(Error::new(
+                StatusCode::BadSecurityPolicyRejected,
+                format!(
+                    "OpenSecureChannel under policy \"{security_policy_uri}\" on a channel \
+                     already open under {}",
+                    self.security_policy
+                ),
+            ));
+        }
+
         match security_policy {
             SecurityPolicy::Unknown => {
                 return Err(Error::new(StatusCode::BadSecurityPolicyRejected, format!(
@@ -837,6 +852,17 @@ impl SecureChannel {
                     StatusCode::BadCertificateInvalid,
                     "OpenSecureChannel response is not signed by the server certificate \
                      the channel was opened to",
+                ));
+            }
+        }
+
+        if established {
+            let expected = self.remote_cert.as_ref().map(|c| c.as_byte_string());
+            if expected.as_ref() != Some(&sender_certificate.as_byte_string()) {
+                return Err(Error::new(
+                    StatusCode::BadCertificateInvalid,
+                    "OpenSecureChannel on an open channel is not signed by the certificate \
+                     the channel was opened with",
                 ));
             }
         }

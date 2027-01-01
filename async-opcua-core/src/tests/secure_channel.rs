@@ -426,4 +426,88 @@ mod open_secure_channel_binding {
             assert_eq!(err.status(), StatusCode::BadCertificateInvalid, "{policy}");
         }
     }
+
+    /// A policy None OpenSecureChannel chunk must not change an open channel.
+    #[test]
+    fn open_secure_channel_chunk_cannot_change_an_open_channels_security() {
+        let policy = SecurityPolicy::Basic256Sha256;
+        let client_keys = make_test_cert_2048();
+        let server_keys = make_test_cert_2048();
+
+        let mut server = channel(
+            SecureChannelRole::Server,
+            policy,
+            &server_keys,
+            &client_keys.0,
+        );
+        // A channel with an id is open.
+        server.set_secure_channel_id(1);
+
+        let mut unsecured =
+            SecureChannel::new_no_certificate_store_with_role(SecureChannelRole::Client);
+        unsecured.set_security_mode(MessageSecurityMode::None);
+        unsecured.set_security_policy(SecurityPolicy::None);
+        let chunk = seal(&unsecured, &request(1));
+
+        let err = server
+            .verify_and_remove_security_server(chunk.into(), 0)
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::BadSecurityPolicyRejected);
+        assert_eq!(server.security_policy(), policy);
+        assert_eq!(server.security_mode(), MessageSecurityMode::SignAndEncrypt);
+    }
+
+    /// A renewal signed by another certificate is refused.
+    #[test]
+    fn open_secure_channel_chunk_from_another_certificate_is_refused_on_an_open_channel() {
+        let policy = SecurityPolicy::Basic256Sha256;
+        let client_keys = make_test_cert_2048();
+        let other_keys = make_test_cert_2048();
+        let server_keys = make_test_cert_2048();
+
+        let mut server = channel(
+            SecureChannelRole::Server,
+            policy,
+            &server_keys,
+            &client_keys.0,
+        );
+        server.set_secure_channel_id(1);
+        let other = channel(
+            SecureChannelRole::Client,
+            policy,
+            &other_keys,
+            &server_keys.0,
+        );
+
+        let err = server
+            .verify_and_remove_security_server(seal(&other, &request(1)).into(), 0)
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::BadCertificateInvalid);
+    }
+
+    /// A renewal with the same signer and policy is still accepted.
+    #[test]
+    fn open_secure_channel_renewal_with_the_same_security_is_accepted() {
+        let policy = SecurityPolicy::Basic256Sha256;
+        let client_keys = make_test_cert_2048();
+        let server_keys = make_test_cert_2048();
+        let client = channel(
+            SecureChannelRole::Client,
+            policy,
+            &client_keys,
+            &server_keys.0,
+        );
+        let mut server = channel(
+            SecureChannelRole::Server,
+            policy,
+            &server_keys,
+            &client_keys.0,
+        );
+        server.set_secure_channel_id(1);
+
+        server
+            .verify_and_remove_security_server(seal(&client, &request(1)).into(), 0)
+            .unwrap();
+        assert_eq!(server.security_policy(), policy);
+    }
 }

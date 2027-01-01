@@ -373,6 +373,47 @@ fn validate_chunks_request_id() {
     );
 }
 
+/// An OpenSecureChannel chunk cannot continue another message.
+#[test]
+fn validate_chunks_message_type() {
+    let _ = Test::setup();
+
+    let secure_channel = SecureChannel::new_no_certificate_store();
+    let response = make_large_read_response();
+    // Request id 1 matches the sample chunk, so only the message type differs.
+    let mut chunks = Chunker::encode(
+        SequenceNumberHandle::new_at(true, 1000),
+        1,
+        0,
+        MIN_CHUNK_SIZE,
+        &secure_channel,
+        &response,
+    )
+    .unwrap();
+    assert!(chunks.len() > 2);
+    Chunker::validate_chunks(&secure_channel, &chunks).unwrap();
+
+    chunks[1] = sample_secure_channel_request_data_security_none();
+    assert_eq!(
+        Chunker::validate_chunks(&secure_channel, &chunks)
+            .unwrap_err()
+            .status(),
+        StatusCode::BadTcpMessageTypeInvalid
+    );
+}
+
+#[test]
+fn validate_chunks_empty() {
+    let _ = Test::setup();
+    let secure_channel = SecureChannel::new_no_certificate_store();
+    assert_eq!(
+        Chunker::validate_chunks(&secure_channel, &[])
+            .unwrap_err()
+            .status(),
+        StatusCode::BadUnexpectedError
+    );
+}
+
 /// Test creating a request, encoding it and decoding it.
 #[test]
 fn chunk_open_secure_channel() {

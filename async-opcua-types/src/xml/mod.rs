@@ -13,7 +13,7 @@ pub use opcua_xml::{XmlStreamReader, XmlStreamWriter};
 
 use std::{
     io::{Cursor, Read},
-    str::{from_utf8, FromStr},
+    str::from_utf8,
 };
 
 pub use opcua_xml::schema::opc_ua_types::XmlElement;
@@ -34,7 +34,7 @@ fn mk_node_id(node_id: &opc_ua_types::NodeId, ctx: &Context<'_>) -> Result<NodeI
     let Some(idf) = &node_id.identifier else {
         return Ok(NodeId::null());
     };
-    let Ok(mut parsed) = NodeId::from_str(idf) else {
+    let Ok(mut parsed) = NodeId::from_str_with_namespaces(idf, ctx.namespaces()) else {
         return Err(Error::decoding(format!("Invalid node ID: {idf}")));
     };
     parsed.namespace = ctx.resolve_namespace_index(parsed.namespace)?;

@@ -2,10 +2,14 @@
 //! which is used to identify nodes in the address space of an OPC-UA server.
 
 use std::{
+    borrow::Cow,
     fmt,
     io::{Read, Write},
     str::FromStr,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        LazyLock,
+    },
 };
 
 mod id_ref;
@@ -24,9 +28,11 @@ pub use identifier::{
 
 use crate::{
     read_u16, read_u32, read_u8, write_u16, write_u32, write_u8, BinaryDecodable, BinaryEncodable,
-    ByteString, DataTypeId, EncodingResult, Error, Guid, MethodId, ObjectId, ReferenceTypeId,
-    StatusCode, UAString, UaNullable, VariableId,
+    ByteString, DataTypeId, EncodingResult, Error, Guid, MethodId, NamespaceMap, ObjectId,
+    ReferenceTypeId, StatusCode, UAString, UaNullable, VariableId,
 };
+
+static MAP: LazyLock<NamespaceMap> = LazyLock::new(NamespaceMap::new);
 
 #[derive(Debug)]
 /// Error returned from working with node IDs.
@@ -51,11 +57,7 @@ pub struct NodeId {
 
 impl fmt::Display for NodeId {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        if self.namespace != 0 {
-            write!(f, "ns={};{}", self.namespace, self.identifier)
-        } else {
-            write!(f, "{}", self.identifier)
-        }
+        self.fmt_internal(f, &MAP)
     }
 }
 
@@ -175,28 +177,7 @@ impl BinaryDecodable for NodeId {
 impl FromStr for NodeId {
     type Err = StatusCode;
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        // Parses a node from a string using the format specified in 5.1.12 part 6
-        //
-        // <node-id>	        = <identifier>
-        // <node-id>	        =/ <namespace-index> ";" <identifier>
-        // <namespace-index>    = "ns=" 1*DIGIT
-
-        let (namespace, s) = match s.strip_prefix("ns=") {
-            Some(s) => {
-                let (ns, s) = s.split_once(';').ok_or(StatusCode::BadNodeIdInvalid)?;
-                let ns = ns
-                    .parse::<u16>()
-                    .map_err(|_| StatusCode::BadNodeIdInvalid)?;
-                (ns, s)
-            }
-            None => (0, s),
-        };
-
-        let identifier = s
-            .parse::<Identifier>()
-            .map_err(|_| StatusCode::BadNodeIdInvalid)?;
-
-        Ok(NodeId::new(namespace, identifier))
+        Self::from_str_with_namespaces(s, &MAP)
     }
 }
 
@@ -290,6 +271,60 @@ impl NodeId {
         NodeId {
             namespace,
             identifier: value.into(),
+        }
+    }
+
+    /// Parses a node id from a string using the format specified in 5.1.12 part 6
+    pub fn from_str_with_namespaces(
+        s: &str,
+        namespaces: &NamespaceMap,
+    ) -> Result<Self, StatusCode> {
+        // <node-id>            = <identifier>
+        // <node-id>            =/ <namespace-index> ";" <identifier>
+        // <node-id>            =/ <namespace-uri> ";" <identifier>
+        // <namespace-index>    = "ns=" 1*DIGIT
+        // <namespace-uri>      = "nsu=" ENCODEDURI
+
+        let (namespace, s) = match try_parse_node_id_part(s, "ns=")? {
+            Some((ns, s)) => (ns, s),
+            None => match try_parse_node_id_uri_part(s, "nsu=")? {
+                Some((nsu, s)) => {
+                    let ns = namespaces
+                        .get_index(nsu.as_str())
+                        .ok_or(StatusCode::BadNodeIdInvalid)?;
+                    (ns, s)
+                }
+                None => (0, s),
+            },
+        };
+
+        let identifier = s
+            .parse::<Identifier>()
+            .map_err(|_| StatusCode::BadNodeIdInvalid)?;
+
+        Ok(NodeId::new(namespace, identifier))
+    }
+
+    /// Formats a node id as a string using the format specified in 5.1.12 part 6
+    pub fn to_string_with_namespaces(&self, namespaces: &NamespaceMap) -> String {
+        let mut s = String::new();
+        self.fmt_internal(&mut s, namespaces).unwrap();
+        s
+    }
+
+    fn fmt_internal(&self, w: &mut impl fmt::Write, namespaces: &NamespaceMap) -> fmt::Result {
+        if self.namespace == 0 {
+            return write!(w, "{}", self.identifier);
+        }
+
+        let nsu = namespaces
+            .known_namespaces()
+            .iter()
+            .find_map(|(ns, idx)| (*idx == self.namespace).then_some(ns));
+
+        match nsu {
+            Some(nsu) => write!(w, "nsu={};{}", percent_encode_uri(nsu), self.identifier),
+            None => write!(w, "ns={};{}", self.namespace, self.identifier),
         }
     }
 
@@ -411,5 +446,53 @@ impl NodeId {
             Identifier::Numeric(i) => Some(*i),
             _ => None,
         }
+    }
+}
+
+static CONTROL_SEMICOLON: LazyLock<percent_encoding_rfc3986::AsciiSet> =
+    LazyLock::new(|| percent_encoding_rfc3986::CONTROLS.add(b';'));
+
+pub(crate) fn percent_encode_uri(uri: &str) -> Cow<'_, str> {
+    percent_encoding_rfc3986::utf8_percent_encode(uri, &CONTROL_SEMICOLON).into()
+}
+
+pub(crate) fn percent_decode_uri(s: &str) -> Result<String, StatusCode> {
+    let uri = percent_encoding_rfc3986::percent_decode_str(s)
+        .map_err(|_| StatusCode::BadNodeIdInvalid)?
+        .decode_utf8()
+        .map_err(|_| StatusCode::BadNodeIdInvalid)?
+        .into_owned();
+
+    Ok(uri)
+}
+
+pub(crate) fn try_parse_node_id_part<'a, T>(
+    s: &'a str,
+    prefix: &str,
+) -> Result<Option<(T, &'a str)>, StatusCode>
+where
+    T: FromStr,
+{
+    match s.strip_prefix(prefix) {
+        Some(s) => {
+            let (v, s) = s.split_once(';').ok_or(StatusCode::BadNodeIdInvalid)?;
+            let v = v.parse::<T>().map_err(|_| StatusCode::BadNodeIdInvalid)?;
+            Ok(Some((v, s)))
+        }
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn try_parse_node_id_uri_part<'a>(
+    s: &'a str,
+    prefix: &str,
+) -> Result<Option<(String, &'a str)>, StatusCode> {
+    match s.strip_prefix(prefix) {
+        Some(s) => {
+            let (uri, s) = s.split_once(';').ok_or(StatusCode::BadNodeIdInvalid)?;
+            let uri = percent_decode_uri(uri)?;
+            Ok(Some((uri, s)))
+        }
+        None => Ok(None),
     }
 }

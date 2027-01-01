@@ -1,8 +1,5 @@
 use crate::xml::*;
-use std::{
-    io::{Read, Write},
-    str::FromStr,
-};
+use std::io::{Read, Write};
 
 use super::NodeId;
 
@@ -42,7 +39,7 @@ impl XmlDecodable for NodeId {
         };
 
         let val_str = context.resolve_alias(&val);
-        let mut id = NodeId::from_str(val_str)
+        let mut id = NodeId::from_str_with_namespaces(val_str, context.namespaces())
             .map_err(|e| Error::new(e, format!("Invalid node ID: {val_str}")))?;
         id.namespace = context.resolve_namespace_index(id.namespace)?;
         Ok(id)

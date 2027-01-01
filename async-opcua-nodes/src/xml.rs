@@ -1,6 +1,5 @@
 use std::{
     path::Path,
-    str::FromStr,
     sync::{Arc, OnceLock},
 };
 
@@ -157,7 +156,8 @@ impl NodeSet2Import {
     ) -> Result<NodeId, Error> {
         let node_id_str = ctx.resolve_alias(&node_id.0);
 
-        let Some(mut parsed) = NodeId::from_str(node_id_str).ok() else {
+        let Some(mut parsed) = NodeId::from_str_with_namespaces(node_id_str, ctx.namespaces()).ok()
+        else {
             return Err(Error::decoding(format!(
                 "Failed to parse node ID: {node_id_str}"
             )));

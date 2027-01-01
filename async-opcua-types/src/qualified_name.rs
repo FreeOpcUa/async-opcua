@@ -4,18 +4,17 @@
 
 //! Contains the definition of `QualifiedName`.
 use std::{
-    fmt::Display,
+    fmt::{self, Display},
     io::{Read, Write},
+    str::FromStr,
     sync::LazyLock,
 };
 
-use percent_encoding_rfc3986::percent_decode_str;
-use regex::Regex;
-
 use crate::{
     encoding::{BinaryDecodable, BinaryEncodable, EncodingResult},
+    node_id::{percent_encode_uri, try_parse_node_id_uri_part},
     string::*,
-    NamespaceMap, UaNullable,
+    NamespaceMap, StatusCode, UaNullable,
 };
 
 #[allow(unused)]
@@ -23,21 +22,7 @@ mod opcua {
     pub(super) use crate as types;
 }
 
-/// An identifier for a error or condition that is associated with a value or an operation.
-///
 /// A name qualified by a namespace.
-///
-/// For JSON, the namespace_index is saved as "Uri" and MUST be a numeric value or it will not parse. This is
-/// is in accordance with OPC UA spec that says to save the index as a numeric according to rules cut and
-/// pasted from spec below:
-///
-/// Name   The Name component of the QualifiedName.
-///
-/// Uri    The _NamespaceIndexcomponent_ of the QualifiedNameencoded as a JSON number. The Urifield
-///        is omitted if the NamespaceIndex equals 0. For the non-reversible form, the
-///        NamespaceUriassociated with the NamespaceIndexportion of the QualifiedNameis encoded as
-///        JSON string unless the NamespaceIndexis 1 or if NamespaceUriis unknown. In these cases,
-///        the NamespaceIndexis encoded as a JSON number.
 #[derive(PartialEq, Debug, Clone, Eq, Hash)]
 pub struct QualifiedName {
     /// The namespace index
@@ -146,8 +131,15 @@ mod json {
                 return Ok(QualifiedName::null());
             }
 
+            // Abnormal state occurs when the decoder cannot convert a NamespaceUri to a NamespaceIndex.
+            // If this occurs the decoder shall set the NamespaceIndex to 0 and the Name to the
+            // raw JSON string that includes the NamespaceUri that cannot be decoded.
+
             let raw = stream.next_str()?;
-            Ok(QualifiedName::parse(raw, ctx.namespaces()))
+            Ok(
+                QualifiedName::from_str_with_namespaces(raw, ctx.namespaces())
+                    .unwrap_or_else(|_| QualifiedName::new(0, raw)),
+            )
         }
     }
 }
@@ -213,18 +205,21 @@ impl BinaryDecodable for QualifiedName {
     }
 }
 
+static MAP: LazyLock<NamespaceMap> = LazyLock::new(NamespaceMap::new);
+
 impl Display for QualifiedName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.namespace_index > 0 {
-            write!(f, "{}:{}", self.namespace_index, self.name)
-        } else {
-            write!(f, "{}", self.name)
-        }
+        self.fmt_internal(f, &MAP)
     }
 }
 
-static NUMERIC_QNAME_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"^(\d+):(.*)$"#).unwrap());
+impl FromStr for QualifiedName {
+    type Err = StatusCode;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_str_with_namespaces(s, &MAP)
+    }
+}
 
 impl QualifiedName {
     /// Create a new qualified name from namespace index and name.
@@ -251,35 +246,64 @@ impl QualifiedName {
         self.namespace_index == 0 && self.name.is_null()
     }
 
-    /// Parse a QualifiedName from a string.
-    /// Note that QualifiedName parsing is unsolvable. This does a best-effort.
-    /// If parsing fails, we will capture the string as a name with namespace index 0.
-    pub fn parse(raw: &str, namespaces: &NamespaceMap) -> QualifiedName {
-        // First, try parsing the string as a numeric QualifiedName.
-        if let Some(caps) = NUMERIC_QNAME_REGEX.captures(raw) {
-            // Ignore errors here, if we fail we fall back on other options.
-            if let Ok(namespace_index) = caps.get(1).unwrap().as_str().parse::<u16>() {
-                let name = caps.get(2).unwrap().as_str();
-                if namespaces
-                    .known_namespaces()
-                    .iter()
-                    .any(|n| n.1 == &namespace_index)
-                {
-                    return QualifiedName::new(namespace_index, name);
+    /// Parses a qualified name from a string using the format specified in 5.1.12 part 6
+    pub fn from_str_with_namespaces(
+        s: &str,
+        namespaces: &NamespaceMap,
+    ) -> Result<Self, StatusCode> {
+        // <qualified-name> = <name>
+        // <qualified-name> =/ <short-index> ":" <name>
+        // <qualified-name> =/ <namespace-uri> ";" <name>
+        // <name>           = 1*(UNICODE)
+        // <short-index>    = 1*DIGIT
+        // <namespace-uri>	= "nsu=" ENCODEDURI
+        //
+        // The form without a prefix shall only be used for QualifiedNames in the OPC UA Namespace.
+        // This is unambiguous because the Name portion of a QualifiedName in the OPC UA Namespace
+        // starting with a sequence of digits followed by a colon is prohibited.
+
+        let mut ns_name = match s.split_once(':') {
+            Some((ns, name)) => ns.parse::<u16>().ok().map(|ns| (ns, name)),
+            None => None,
+        };
+
+        if ns_name.is_none() {
+            ns_name = match try_parse_node_id_uri_part(s, "nsu=") {
+                Ok(Some((nsu, name))) => {
+                    let Some(ns) = namespaces.get_index(nsu.as_str()) else {
+                        return Err(StatusCode::BadNodeIdInvalid);
+                    };
+                    Some((ns, name))
                 }
+                _ => None,
             }
         }
 
-        // Next, see if the string contains a semicolon, and if it does, try treating the first half as a URI.
-        if let Some((l, r)) = raw.split_once(";") {
-            if let Ok(l) = percent_decode_str(l) {
-                if let Some(namespace_index) = namespaces.get_index(l.decode_utf8_lossy().as_ref())
-                {
-                    return QualifiedName::new(namespace_index, r);
-                }
-            }
+        let (ns, name) = ns_name.unwrap_or((0, s));
+
+        Ok(QualifiedName::new(ns, name))
+    }
+
+    /// Formats a qualified name as a string using the format specified in 5.1.12 part 6
+    pub fn to_string_with_namespaces(&self, namespaces: &NamespaceMap) -> String {
+        let mut s = String::new();
+        self.fmt_internal(&mut s, namespaces).unwrap();
+        s
+    }
+
+    fn fmt_internal(&self, w: &mut impl fmt::Write, namespaces: &NamespaceMap) -> fmt::Result {
+        if self.namespace_index == 0 {
+            return write!(w, "{}", self.name);
         }
 
-        QualifiedName::new(0, raw)
+        let nsu = namespaces
+            .known_namespaces()
+            .iter()
+            .find_map(|(ns, idx)| (*idx == self.namespace_index).then_some(ns));
+
+        match nsu {
+            Some(nsu) => write!(w, "nsu={};{}", percent_encode_uri(nsu), self.name),
+            None => write!(w, "{}:{}", self.namespace_index, self.name),
+        }
     }
 }

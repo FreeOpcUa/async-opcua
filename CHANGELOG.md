@@ -62,6 +62,7 @@ Adds the `RSA-DH-AesGcm` security policy, the first policy with authenticated en
 #### Fixed
 
  - Reject a second Issue request on a connection with an already open secure channel.
+ - An OpenSecureChannel chunk can no longer change the security policy or certificate of an open channel, and non-final OpenSecureChannel and CloseSecureChannel chunks are rejected.
 
 ## 0.20.1 - 2026-12-21
 
